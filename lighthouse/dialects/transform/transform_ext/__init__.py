@@ -67,6 +67,7 @@ from .ops.sink_normalization_past_contraction import (
     sink_normalization_past_contraction,
 )
 from .ops.move_contraction_scale_to_lhs import move_contraction_scale_to_lhs
+from .ops.split_reduction_loop_by_index_mask import split_reduction_loop_by_index_mask
 
 __all__ = [
     "REDUCTION_LOOP_ATTR_NAME",
@@ -130,6 +131,7 @@ __all__ = [
     "sink_extract_slice_into_loop",
     "sink_normalization_past_contraction",
     "split_concat_output",
+    "split_reduction_loop_by_index_mask",
     "tag_subgraphs",
     "trace_producers",
     "update_address_space",
