@@ -63,12 +63,13 @@ def apply_subgraph_tiling(
     force_wg_subtile: list[int] | None = None,
     force_reduction_tile: list[int] | None = None,
 ) -> ir.Operation:
-    """Partition attention, reduction, GEMM and elementwise subgraphs and tile
-    each into its own workgroup-parallel scf.forall, i.e. its own kernel.
+    """Partition and tile Linalg computations into XeGPU workgroup kernels.
 
     Reshape preparation, cast normalization and shared-producer isolation run
     before annotation-only tagging or tiling.
-    Attention is claimed first so softmax stays with its contractions.
+    Embedding lookups are reserved as standalone kernels and require in-range
+    token IDs because XeVM does not lower their assertions. Attention
+    is claimed before reductions so softmax stays with its contractions.
     Normalization reductions are claimed before GEMM to materialize their
     outputs once, including when shared by multiple projections.
     GEMM subgraphs then claim their epilogue chains; the
@@ -80,9 +81,23 @@ def apply_subgraph_tiling(
     func = _prepare_iteration_spaces(func)
     with ir.InsertionPoint(transform.apply_patterns(func).patterns):
         structured.apply_patterns_linalg_swap_extract_slice_with_fill()
-    kinds = ["attention", "reduction", "gemm", "elementwise"]
+    kinds = ["checked_embedding", "attention", "reduction", "gemm", "elementwise"]
     func = transform_ext.prepare_subgraphs(func, kinds)
     transform_ext.tag_subgraphs(func, kinds)
+
+    with lh_transform.foreach(_subgraph_anchors(func, "checked_embedding")) as anchor:
+        leading = transform_ext.get_leading_unit_tile_sizes(anchor)
+        width = transform.param_constant(
+            transform.AnyParamType.get(),
+            ir.IntegerAttr.get(ir.IntegerType.get_signless(64), 256),
+        )
+        sizes = transform.merge_handles([leading, width])
+        tiled, wg_loop = structured.TileUsingForallOp(anchor, tile_sizes=sizes).results
+        transform_ext.rewrite_checked_embedding(tiled)
+        # We currently cannot lower cf.asserts to xegpu so we remove them here.
+        transform_ext.remove_asserts(wg_loop)
+        transform.apply_dce(wg_loop)
+        transform.yield_()
 
     with lh_transform.foreach(_subgraph_anchors(func, "reduction")) as anchor:
         producers, _ = transform_ext.get_subgraph_ops(anchor)
@@ -144,12 +159,20 @@ def apply_subgraph_tiling(
 
         wg_loop = _tile_subgraph(anchor, producers, consumers, [wg_m, wg_n])
 
-        # k loop tiling
+        # Tile the GEMM reduction dimension and fuse operand transposes already
+        # in this workgroup. Keep accumulator initialization outside the K loop.
         wg_matmul = match(wg_loop, ops={"linalg.matmul"})
-        lh_transform.tile(
-            wg_matmul,
-            tile_sizes=[0, 0, k_tile],
-            fuse_producers=True,
+        transposes = transform_ext.filter_by_name(
+            transform_ext.trace_producers(wg_matmul, scope=wg_loop),
+            "linalg.transpose",
+        )
+        _, k_loop = structured.TileUsingForOp(wg_matmul, sizes=[0, 0, k_tile]).results
+        anytype = transform.AnyOpType.get()
+        structured.structured_fuse_into_containing_op(
+            anytype,
+            anytype,
+            producer_op=transposes,
+            containing_op=k_loop,
         )
         lh_transform.cleanup(wg_loop)
         transform.yield_()
@@ -186,9 +209,12 @@ def _tile_reduction_body(wg_loop, reduction_tile):
     anytype = transform.AnyOpType.get()
 
     def fuse_producers(target, loop):
+        # A preceding reduction and its producers belong to a different loop.
         producers = transform_ext.filter_by_name(
             transform_ext.filter_elementwise(
-                transform_ext.trace_producers(target, scope=wg_loop)
+                transform_ext.trace_producers(
+                    target, scope=wg_loop, stop_at_reductions=True
+                )
             ),
             "linalg.generic",
         )
@@ -221,14 +247,23 @@ def _tile_reduction_body(wg_loop, reduction_tile):
 
 
 def _prepare_iteration_spaces(func):
-    """Prepare generic iteration spaces before subgraph tagging and WG tiling."""
+    """Prepare linalg iteration spaces for subgraph tagging and WG tiling.
+
+    Fold reshape boundaries into linalg loops so WG producer fusion can reach
+    and tile the producing computation. Keep concat-only singleton axes out
+    of the resulting iteration spaces.
+    """
+    func = transform_ext.fold_unit_dims_through_concat(func)
+    lh_transform.cleanup(func)
     for i in range(3):
-        # Fold reshape ops by expansion and fold extract_slice into tensor.empty
-        # Repeat until no more folding.
-        func = transform_ext.fold_reshape_ops_by_expansion(func)
+        # Alternate expansion with empty-tensor folding and canonicalization
+        # to expose further reshape folds.
+        func = transform_ext.fold_reshape_ops_by_expansion(
+            func, preserve_input_unit_dims=True
+        )
         with ir.InsertionPoint(transform.apply_patterns(func).patterns):
             tensor.apply_patterns_tensor_fold_tensor_empty(fold_single_use_only=False)
-    lh_transform.cleanup(func)
+        lh_transform.cleanup(func)
     return func
 
 
