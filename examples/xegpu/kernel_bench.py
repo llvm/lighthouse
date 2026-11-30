@@ -32,26 +32,26 @@ the MLP benchmarks are supported.
 Usage:
 
 Run level 1 benchmark 1
-    python xegpu_kernel_bench.py -l 1 -b 1
+    python kernel_bench.py -l 1 -b 1
 
 Run level 1 benchmarks 1 and 2
-    python xegpu_kernel_bench.py -l 1 -b 1 2
+    python kernel_bench.py -l 1 -b 1 2
 
 Run all level 1 benchmarks
-    python xegpu_kernel_bench.py -l 1
+    python kernel_bench.py -l 1
 
 Run using bfloat16 datatype
-    python xegpu_kernel_bench.py -l 1 -b 1 --datatype bf16
+    python kernel_bench.py -l 1 -b 1 --datatype bf16
 
 Increase verbosity
-    python xegpu_kernel_bench.py -l 1 -b 1 -vv
+    python kernel_bench.py -l 1 -b 1 -vv
 
 Dump the kernel at a specific stage of the pipeline, does not execute the
 benchmark
-    python xegpu_kernel_bench.py -l 1 -b 1 --dump-kernel bufferized
+    python kernel_bench.py -l 1 -b 1 --dump-kernel bufferized
 
 See all commandline options
-    python xegpu_kernel_bench.py --help
+    python kernel_bench.py --help
 """
 
 from pathlib import Path

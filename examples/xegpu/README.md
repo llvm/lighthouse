@@ -147,6 +147,61 @@ Add bias to all layers and ReLU to hidden layers:
 python mlp.py --bias --relu ...
 ```
 
+## KernelBench benchmark
+
+`kernel_bench.py` imports PyTorch modules, lowers them with the XeGPU pipeline,
+checks the result against PyTorch, and reports timings. It runs either
+[KernelBench](https://github.com/ScalingIntelligence/KernelBench) problems or
+custom kernel files such as the `llama-bench_*.py` examples. A custom kernel
+file defines `Model`, `get_inputs()` and `get_init_inputs()`, as in KernelBench.
+
+KernelBench problems require the submodule:
+
+```bash
+git submodule update --init --recursive
+```
+
+Run level 1 benchmarks 1 and 2:
+
+```bash
+python kernel_bench.py -l 1 -b 1 2
+```
+
+Run a custom kernel file:
+
+```bash
+python kernel_bench.py --input llama-bench_1B_decoder.py
+```
+
+Dump the kernel at a pipeline stage instead of running it:
+
+```bash
+python kernel_bench.py --input llama-bench_1B_decoder.py --dump-kernel xegpu-wg
+```
+
+See `python kernel_bench.py --help` for all options.
+
+## Hugging Face model benchmark
+
+`hf_bench.py` imports a local Hugging Face causal language model as a
+fixed-shape prefill graph and optionally runs it on XPU.
+
+Dump the imported MLIR, or stop at a pipeline stage:
+
+```bash
+python hf_bench.py /path/to/Llama-3.2-1B --output llama.mlir
+python hf_bench.py /path/to/Llama-3.2-1B --dump-kernel xegpu-wg --output llama-wg.mlir
+```
+
+Execute on XPU, verify against eager CPU execution, and time prefill:
+
+```bash
+python hf_bench.py /path/to/Llama-3.2-1B --execute --verify
+python hf_bench.py /path/to/Llama-3.2-1B --execute --benchmark --nwarmup 10 --nruns 30
+```
+
+See `python hf_bench.py --help` for all options.
+
 ## Kernel tuning
 
 ### Matmul kernel tuning based on cost modeling
