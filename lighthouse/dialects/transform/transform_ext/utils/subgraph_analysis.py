@@ -275,6 +275,10 @@ def _match_elementwise(
         otherwise an empty list.
     """
 
+    if is_claimed(op):
+        return []
+
+    block_set = set(block_ops)
     candidates = {
         o for o in block_ops if not is_claimed(o) and _is_elementwise_linalg(o)
     }
@@ -282,7 +286,7 @@ def _match_elementwise(
     while worklist:
         for user in _users(worklist.pop()):
             if (
-                user in block_ops
+                user in block_set
                 and user not in candidates
                 and not is_claimed(user)
                 and isinstance(user.opview, _DATA_MOVEMENT_OPS)
