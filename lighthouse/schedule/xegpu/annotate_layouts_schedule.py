@@ -296,47 +296,6 @@ def annotate_attention(
     # Q@K^T DPAS result tile shape
     qk_sg_data = [sg_rows, red_tile]
 
-    # Insert prefetches for the K and V tiles of the reduction loop. Each
-    # inserts nb_prefetch prefetches ahead of the loop plus one per iteration,
-    # at induction_var + nb_prefetch * step.
-    nb_prefetch = 1
-    if force_nb_prefetch is not None:
-        nb_prefetch = force_nb_prefetch
-    if nb_prefetch > 0:
-        prefetch_shape = [red_tile, d_head]
-        if force_prefetch_tile is not None:
-            assert len(force_prefetch_tile) == 2, (
-                "force_prefetch_tile must have length 2"
-            )
-            prefetch_sg_data = [int_to_param(x) for x in force_prefetch_tile]
-        else:
-            prefetch_sg_data = list(
-                transform_ext.infer_xegpu_prefetch_tile(prefetch_shape, device=device)
-            )
-        prefetch_inst_data = list(prefetch_sg_data)
-        prefetch_sg_layout, _ = transform_ext.compute_sg_layout(
-            prefetch_shape, prefetch_sg_data
-        )
-        # Add prefetch ops to loads within the reduction loop.
-        all_load_ops = lh_transform.match_op(gpu_func, "xegpu.load_nd")
-        with lh_transform.foreach(all_load_ops) as load_op:
-            # Loop over each load op.
-            parent_for = transform.get_parent_op(
-                anytype, load_op, op_name="scf.for", allow_empty_results=True
-            )
-            with lh_transform.foreach(parent_for):
-                # Add prefetch if parent is an scf.for loop.
-                add_prefetch(
-                    load_op,
-                    nb_prefetch,
-                    sg_layout=prefetch_sg_layout,
-                    sg_data=prefetch_sg_data,
-                    inst_data=prefetch_inst_data,
-                )
-                transform.yield_()
-            transform.yield_()
-        lh_transform.cleanup(gpu_func)
-
     # Compute output layout from tile sizes
     result_tile = transform.merge_handles([int_to_param(0), d_head])
     out_sg_layout, out_sg_data = transform_ext.compute_sg_layout(
@@ -348,49 +307,45 @@ def annotate_attention(
     store_op = transform_ext.extract_handle(store_nd_ops, 0, silenceable=True)
     xegpu.set_anchor_layout(store_op, sg_layout=out_sg_layout, sg_data=out_sg_data)
 
-    # Set layout for xegpu.load_nd ops (3 total: Q, K, V)
-    load_nd_ops = lh_transform.match_op(gpu_func, "xegpu.load_nd")
+    # Follow the DPAS operands: auxiliary loads (e.g. a mask) can precede K or V.
+    dpas_ops = lh_transform.match_op(gpu_func, "xegpu.dpas")
+    qk_dpas_op = transform_ext.extract_handle(dpas_ops, 0, silenceable=True)
+    pv_dpas_op = transform_ext.extract_handle(dpas_ops, 1, silenceable=True)
+    anyvalue = transform.AnyValueType.get()
+    q_load = xegpu.get_load_op(transform.get_operand(anyvalue, qk_dpas_op, [0]))
+    k_load = xegpu.get_load_op(transform.get_operand(anyvalue, qk_dpas_op, [1]))
+    v_load = xegpu.get_load_op(transform.get_operand(anyvalue, pv_dpas_op, [1]))
 
-    # First load_nd: Q layout
-    load_op = transform_ext.extract_handle(load_nd_ops, 0, silenceable=True)
     q_load_inst_data = [16, 16]
     if force_q_load_tile is not None:
         assert len(force_q_load_tile) == 2, "force_q_load_tile must have length 2"
         q_load_inst_data = list(force_q_load_tile)
     xegpu.set_anchor_layout(
-        load_op,
+        q_load,
         sg_layout=out_sg_layout,
         sg_data=out_sg_data,
         inst_data=q_load_inst_data,
     )
 
-    # Second load_nd: K layout
-    load_op = transform_ext.extract_handle(load_nd_ops, 1, silenceable=True)
     xegpu.set_anchor_layout(
-        load_op,
+        k_load,
         sg_layout=kv_sg_layout,
         sg_data=kv_load_sg_data,
         order=k_load_order,
     )
 
-    # Third load_nd: V layout
-    load_op = transform_ext.extract_handle(load_nd_ops, 2, silenceable=True)
     v_load_inst_data = [32, 32]
     if force_v_load_tile is not None:
         assert len(force_v_load_tile) == 2, "force_v_load_tile must have length 2"
         v_load_inst_data = list(force_v_load_tile)
     xegpu.set_anchor_layout(
-        load_op,
+        v_load,
         sg_layout=kv_sg_layout,
         sg_data=kv_load_sg_data,
         inst_data=v_load_inst_data,
     )
 
-    # Set layout for xegpu.dpas ops (2 total: Q@K^T and P@V)
-    dpas_ops = lh_transform.match_op(gpu_func, "xegpu.dpas")
-
     # Layouts for the Q@K^T dpas:
-    qk_dpas_op = transform_ext.extract_handle(dpas_ops, 0, silenceable=True)
     # Index 0: Q layout
     xegpu.set_anchor_layout(
         qk_dpas_op,
@@ -414,7 +369,6 @@ def annotate_attention(
     )
 
     # Layouts for the P@V dpas:
-    pv_dpas_op = transform_ext.extract_handle(dpas_ops, 1, silenceable=True)
     # Index 0: QK (attention weights) layout
     xegpu.set_anchor_layout(
         pv_dpas_op,
@@ -437,6 +391,41 @@ def annotate_attention(
         index=2,
     )
 
+    # Only K/V loads have the [red_tile, d_head] prefetch shape; auxiliary
+    # loads such as an external mask can have a different tile orientation.
+    nb_prefetch = 1 if force_nb_prefetch is None else force_nb_prefetch
+    if nb_prefetch > 0:
+        prefetch_shape = [red_tile, d_head]
+        if force_prefetch_tile is not None:
+            assert len(force_prefetch_tile) == 2, (
+                "force_prefetch_tile must have length 2"
+            )
+            prefetch_sg_data = [int_to_param(x) for x in force_prefetch_tile]
+        else:
+            prefetch_sg_data = list(
+                transform_ext.infer_xegpu_prefetch_tile(prefetch_shape, device=device)
+            )
+        prefetch_inst_data = list(prefetch_sg_data)
+        prefetch_sg_layout, _ = transform_ext.compute_sg_layout(
+            prefetch_shape, prefetch_sg_data
+        )
+        kv_loads = transform.merge_handles([k_load, v_load])
+        with lh_transform.foreach(kv_loads) as load_op:
+            parent_for = transform.get_parent_op(
+                anytype, load_op, op_name="scf.for", allow_empty_results=True
+            )
+            with lh_transform.foreach(parent_for):
+                add_prefetch(
+                    load_op,
+                    nb_prefetch,
+                    sg_layout=prefetch_sg_layout,
+                    sg_data=prefetch_sg_data,
+                    inst_data=prefetch_inst_data,
+                )
+                transform.yield_()
+            transform.yield_()
+        lh_transform.cleanup(gpu_func)
+
 
 def annotate_elementwise(gpu_func: ir.Value[transform.AnyOpType]):
     """Anchor stores with shape-derived SG tiles and propagate layouts to loads."""
@@ -447,7 +436,7 @@ def annotate_elementwise(gpu_func: ir.Value[transform.AnyOpType]):
     )
     transform.match_operation_empty(unsupported)
     # Check that there's at least one store op to anchor.
-    stores = lh_transform.match_op(gpu_func, "xegpu.store_nd")
+    stores = lh_transform.match_op(gpu_func, ["xegpu.store_nd", "xegpu.store"])
     transform_ext.extract_handle(stores, 0, silenceable=True)
     with lh_transform.foreach(stores) as store:
         wg_tile, sg_tile = transform_ext.infer_xegpu_elementwise_params(store)

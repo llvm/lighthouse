@@ -24,6 +24,9 @@ from lighthouse.dialects.transform.transform_ext.ops.filter_elementwise import (
 from lighthouse.dialects.transform.transform_ext.ops.filter_reduction_ops import (
     is_reduction_op,
 )
+from lighthouse.dialects.transform.transform_ext.ops.rewrite_checked_embedding import (
+    match_checked_embedding,
+)
 from lighthouse.utils.mlir import opview
 from lighthouse.dialects.transform.transform_ext.ops.filter_contraction_ops import (
     is_contraction_op,
@@ -117,16 +120,34 @@ def _is_elementwise_linalg(op: ir.Operation) -> bool:
 def _match_gemm(
     op: ir.Operation, block_ops, is_claimed=is_tagged
 ) -> list[tuple[list, ir.Operation]]:
-    """GEMM subgraph: matmul, its single-use elementwise epilogue chain, and the
-    elementwise producers (fill, transposes, broadcasts, ...) feeding it.
-    Producers are collected without cloning or redirecting uses. The anchor is
-    the last op of the epilogue chain. Token-only expansions and elementwise
-    epilogue DAGs are also claimed forward. At a join, the last available branch owns the
-    epilogue: external computations must precede the root matmul. Local
-    elementwise setup may follow it if its inputs are available. This
-    keeps parallel projections separate and their join before the next GEMM.
-    Collapses into a following GEMM remain outside to avoid tile-local
-    reshape copies during bufferization."""
+    """Match the GEMM subgraph rooted at op in the operation block.
+
+    Starting from an unclaimed linalg.matmul, collect its single-use
+    elementwise epilogue chain and use the last op of that chain as the
+    anchor. If there is no such epilogue, the matmul itself is the anchor.
+    Also collect elementwise producers such as fills, transposes and
+    broadcasts, without cloning operations or redirecting uses.
+
+    Extend the subgraph through elementwise epilogue branches and
+    expand_shape ops that leave the trailing dimension unchanged. At a join,
+    other inputs must be available before the root matmul, or computable by
+    local elementwise ops from available inputs. This keeps parallel
+    projections separate and assigns their join to the last available
+    branch, before the next GEMM. Leave collapse_shape consumers outside
+    to avoid tile-local reshape copies during bufferization.
+
+    Args:
+        op: Candidate linalg.matmul operation.
+        block_ops: Operations of the block, in program order.
+        is_claimed: Predicate identifying operations unavailable for matching.
+            Defaults to checking existing subgraph tags.
+
+    Returns:
+        A list of matched subgraphs as (members, anchor) tuples, where members
+        contains the collected operations and anchor is the linalg operation
+        to tile. Contains one tuple if a match is found, otherwise an empty
+        list. Members are not necessarily in program order.
+    """
     if not isinstance(op.opview, linalg.MatmulOp) or is_claimed(op):
         return []
     members = [op]
@@ -228,20 +249,52 @@ def _forward_closure(root: ir.Operation, members: list) -> list:
 def _match_elementwise(
     op: ir.Operation, block_ops: list, is_claimed=is_tagged
 ) -> list[tuple[list, ir.Operation]]:
-    """Elementwise subgraphs: connected components of untagged elementwise
-    linalg ops and the static data movement ops between them (reshapes, slices,
-    concats). The anchor is the first linalg op from which all linalg members
-    are reachable; the remaining ops are fused forward into its loop. Components
-    without such an op are left untagged."""
+    """Match the elementwise subgraph containing op in the operation block.
 
-    def candidate(o):
-        return (
-            o in block_ops
-            and not is_claimed(o)
-            and (_is_elementwise_linalg(o) or isinstance(o.opview, _DATA_MOVEMENT_OPS))
-        )
+    A subgraph is a connected component of unclaimed elementwise linalg ops
+    and their downstream reshapes, slices and concats within block_ops.
+    Data movement ops without an unclaimed elementwise linalg producer are
+    excluded, so shared input views do not merge independent computations.
 
-    if not candidate(op):
+    The anchor is the first linalg op in block order from which all linalg
+    members are reachable through producer-to-consumer edges. Its consumers
+    can then be fused forward into its tiled loop. If no single anchor covers
+    the component, match from the seed and stop at joins with another unclaimed
+    producer. Later matches treat the already claimed results as inputs.
+
+    Args:
+        op: Operation whose component to match.
+        block_ops: Operations of the block, in program order.
+        is_claimed: Predicate identifying operations unavailable for matching.
+            Defaults to checking existing subgraph tags.
+
+    Returns:
+        A list of matched subgraphs as (members, anchor) tuples, where members
+        contains the subgraph operations in program order and anchor is the
+        linalg operation to tile. Contains one tuple if a match is found,
+        otherwise an empty list.
+    """
+
+    if is_claimed(op):
+        return []
+
+    block_set = set(block_ops)
+    candidates = {
+        o for o in block_ops if not is_claimed(o) and _is_elementwise_linalg(o)
+    }
+    worklist = list(candidates)
+    while worklist:
+        for user in _users(worklist.pop()):
+            if (
+                user in block_set
+                and user not in candidates
+                and not is_claimed(user)
+                and isinstance(user.opview, _DATA_MOVEMENT_OPS)
+            ):
+                candidates.add(user)
+                worklist.append(user)
+
+    if op not in candidates:
         return []
     component = [op]
     worklist = [op]
@@ -251,7 +304,7 @@ def _match_elementwise(
             p for p in map(_producer, current.operands) if p is not None
         ]
         for neighbor in neighbors:
-            if neighbor not in component and candidate(neighbor):
+            if neighbor not in component and neighbor in candidates:
                 component.append(neighbor)
                 worklist.append(neighbor)
     order = {o: i for i, o in enumerate(block_ops)}
@@ -263,18 +316,43 @@ def _match_elementwise(
         reached = _forward_closure(anchor, component)
         if all(o in reached for o in linalg_ops):
             return [(component, anchor)]
-    return []
+    if op not in linalg_ops:
+        return []
+    members = {op}
+    for candidate in component:
+        producers = {_producer(value) for value in candidate.operands} & candidates
+        if producers & members and producers <= members:
+            members.add(candidate)
+    return [([candidate for candidate in component if candidate in members], op)]
 
 
 def _match_reduction(
     op: ir.Operation, block_ops: list, is_claimed=is_tagged
 ) -> list[tuple[list, ir.Operation]]:
-    """Claim normalization without crossing shared input materializations.
+    """Match the reduction subgraph rooted at op in the operation block.
 
-    Follow reduction consumers, including subsequent reductions, then absorb
-    producers only when all their uses are already local. A preceding residual
-    also used after normalization stays outside; the square/cast chain used only
-    by normalization stays inside. Shared fills are isolated during preparation.
+    Starting from an unclaimed generic reduction, follow consumers through
+    elementwise ops and further non-contraction generic reductions. Absorb
+    eligible producers only when all their users are already in the subgraph,
+    except that fills may be shared and isolated later during preparation.
+
+    This groups normalization computations without absorbing shared input
+    materializations: a preceding residual also used after normalization
+    stays outside, while its normalization-only square/cast chain stays inside.
+    Require a single elementwise sink and no external users of other members,
+    except fills. The sink is the anchor.
+
+    Args:
+        op: Candidate linalg.generic operation with a reduction iterator.
+        block_ops: Operations of the block, in program order.
+        is_claimed: Predicate identifying operations unavailable for matching.
+            Defaults to checking existing subgraph tags.
+
+    Returns:
+        A list of matched subgraphs as (members, anchor) tuples, where members
+        contains the subgraph operations in program order and anchor is the
+        elementwise sink to tile. Contains one tuple if a match is found,
+        otherwise an empty list.
     """
     if (
         not isinstance(op.opview, linalg.GenericOp)
@@ -346,7 +424,32 @@ def _contains(op, names):
 
 
 def _match_attention(root, block_ops, is_claimed=is_tagged):
-    """Claim a closed QK-softmax-PV DAG, stopping at projection/RoPE inputs."""
+    """Match the attention subgraph rooted at root in the operation block.
+
+    Starting from an unclaimed QK contraction, collect downstream linalg ops
+    and reshape, slice and transpose operations, stopping at linalg.matmul.
+    Recognize QK-softmax-PV attention by requiring exactly two contractions
+    and the maximum and exponential operations used by softmax.
+
+    Require a single, single-result sink and no external users of other
+    members. Absorb input setup such as casts, broadcasts, fills and constants,
+    but stop at projection results and RoPE arithmetic so they can be matched
+    separately. The anchor is the sink, or its producer after tracing backwards
+    through trailing data movement ops.
+
+    Args:
+        root: Candidate QK contraction, represented by linalg.generic or
+            linalg.batch_matmul.
+        block_ops: Operations of the block, in program order.
+        is_claimed: Predicate identifying operations unavailable for matching.
+            Defaults to checking existing subgraph tags.
+
+    Returns:
+        A list of matched subgraphs as (members, anchor) tuples, where members
+        contains the subgraph operations in program order and anchor is the
+        operation to tile. Contains one tuple if a match is found, otherwise
+        an empty list.
+    """
     if (
         is_claimed(root)
         or root.name not in ("linalg.generic", "linalg.batch_matmul")
@@ -444,7 +547,17 @@ def _match_attention(root, block_ops, is_claimed=is_tagged):
     return [(members, anchor)]
 
 
+def _match_checked_embedding(op, _block_ops, is_claimed=is_tagged):
+    """Reserve each supported checked lookup as a standalone subgraph."""
+    if is_claimed(op) or match_checked_embedding(op) is None:
+        return []
+    if op.results[0].type.shape[-1] % 256:
+        return []
+    return [([op], op)]
+
+
 SUBGRAPH_MATCHERS: dict[str, Callable] = {
+    "checked_embedding": _match_checked_embedding,
     "attention": _match_attention,
     "reduction": _match_reduction,
     "gemm": _match_gemm,

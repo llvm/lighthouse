@@ -34,6 +34,7 @@ from .ops.fuse_forall_epilogue import fuse_forall_epilogue
 from .ops.fold_reshape_ops_by_expansion import fold_reshape_ops_by_expansion
 from .ops.fold_scalar_or_splat_constant import fold_scalar_or_splat_constant
 from .ops.fold_tensor_vector_transfers import fold_tensor_vector_transfers
+from .ops.fold_unit_dims_through_concat import fold_unit_dims_through_concat
 from .ops.filter_by_name import filter_by_name
 from .ops.filter_reduction_ops import filter_reduction_ops
 from .ops.fuse_dependent_reduction_ops import fuse_dependent_reduction_ops
@@ -57,6 +58,7 @@ from .ops.sfc_remap_forall import sfc_remap_forall
 from .ops.remove_asserts import remove_asserts
 from .ops.sink_extract_slice_into_loop import sink_extract_slice_into_loop
 from .ops.split_concat_output import split_concat_output
+from .ops.rewrite_checked_embedding import rewrite_checked_embedding
 from .ops.sink_normalization_past_contraction import (
     sink_normalization_past_contraction,
 )
@@ -86,6 +88,7 @@ __all__ = [
     "fold_reshape_ops_by_expansion",
     "fold_scalar_or_splat_constant",
     "fold_tensor_vector_transfers",
+    "fold_unit_dims_through_concat",
     "fuse_dependent_reduction_ops",
     "fuse_elementwise_op",
     "fuse_elementwise_region",
@@ -116,6 +119,7 @@ __all__ = [
     "replace",
     "reverse_handles",
     "rewrite_attention_row_mask",
+    "rewrite_checked_embedding",
     "sfc_remap_forall",
     "sink_extract_slice_into_loop",
     "sink_normalization_past_contraction",

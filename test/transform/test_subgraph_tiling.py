@@ -632,6 +632,71 @@ def test_mlp_accumulators():
 # CHECK-NEXT: MLP hidden accumulators start at zero; only the final output accumulates
 
 
+def test_gemm_operand_casts():
+    source = """
+#id = affine_map<(m,n)->(m,n)>
+func.func @payload(%a: tensor<256x64xf16>, %b: tensor<256x64xf16>)
+    -> tensor<256x256xf16> {
+  %zero = arith.constant 0.0 : f32
+  %be = tensor.empty() : tensor<64x256xf16>
+  %bt = linalg.transpose ins(%b : tensor<256x64xf16>)
+    outs(%be : tensor<64x256xf16>) permutation = [1,0]
+  %ae = tensor.empty() : tensor<256x64xf32>
+  %af = linalg.generic {indexing_maps=[#id,#id],
+      iterator_types=["parallel","parallel"]}
+    ins(%a : tensor<256x64xf16>) outs(%ae : tensor<256x64xf32>) {
+  ^bb0(%x: f16, %o: f32):
+    %v = arith.extf %x : f16 to f32
+    linalg.yield %v : f32
+  } -> tensor<256x64xf32>
+  %bfe = tensor.empty() : tensor<64x256xf32>
+  %bf = linalg.generic {indexing_maps=[#id,#id],
+      iterator_types=["parallel","parallel"]}
+    ins(%bt : tensor<64x256xf16>) outs(%bfe : tensor<64x256xf32>) {
+  ^bb0(%x: f16, %o: f32):
+    %v = arith.extf %x : f16 to f32
+    linalg.yield %v : f32
+  } -> tensor<64x256xf32>
+  %ce = tensor.empty() : tensor<256x256xf32>
+  %init = linalg.fill ins(%zero : f32) outs(%ce : tensor<256x256xf32>)
+    -> tensor<256x256xf32>
+  %mm = linalg.matmul ins(%af, %bf : tensor<256x64xf32>, tensor<64x256xf32>)
+    outs(%init : tensor<256x256xf32>) -> tensor<256x256xf32>
+  %out = tensor.empty() : tensor<256x256xf16>
+  %cast = linalg.generic {indexing_maps=[#id,#id],
+      iterator_types=["parallel","parallel"]}
+    ins(%mm : tensor<256x256xf32>) outs(%out : tensor<256x256xf16>) {
+  ^bb0(%x: f32, %o: f16):
+    %v = arith.truncf %x : f32 to f16
+    linalg.yield %v : f16
+  } -> tensor<256x256xf16>
+  return %cast : tensor<256x256xf16>
+}
+"""
+    module = run(source, tile)
+    (wg_loop,) = [
+        op for op in operations(module, "scf.forall") if op.name == "scf.forall"
+    ]
+    (matmul,) = operations(module, "linalg.matmul")
+    k_loop = matmul.parent
+    assert k_loop.name == "scf.for"
+    assert k_loop.parent == wg_loop
+    assert len(operations(k_loop, "arith.extf")) == 2
+    (transpose,) = operations(module, "linalg.transpose")
+    assert transpose.parent == k_loop
+    assert list(transpose.results[0].type.shape) == [32, 128]
+    (fill,) = operations(module, "linalg.fill")
+    assert fill.parent == wg_loop
+    assert k_loop.operands[3] == fill.results[0]
+    (cast,) = operations(module, "arith.truncf")
+    assert cast.parent.parent == wg_loop
+    print("GEMM operand casts and transpose fuse into K; fill and epilogue stay out")
+
+
+# CHECK-LABEL: test_gemm_operand_casts
+# CHECK-NEXT: GEMM operand casts and transpose fuse into K; fill and epilogue stay out
+
+
 def test_expanded_projection_cast():
     source = """
 func.func @projection(%a: tensor<256x64xf32>, %b: tensor<64x256xf32>)
@@ -703,6 +768,7 @@ with ir.Context(), ir.Location.unknown():
         test_shared_normalization_input,
         test_late_bias_relu_setup,
         test_mlp_accumulators,
+        test_gemm_operand_casts,
         test_expanded_projection_cast,
     ):
         print(test.__name__)
