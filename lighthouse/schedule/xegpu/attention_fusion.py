@@ -116,6 +116,10 @@ def transform_to_flash_attention(anytype, func, reduction_tile) -> ir.Operation:
         [v_producers, max_producers], deduplicate=True
     )
     with lh_transform.foreach(all_producers) as producer:
+        # A fusion can expose a slice hidden behind a reshape. Bubble it up
+        # before fusing that producer so it has a use inside the reduction loop.
+        with ir.InsertionPoint(transform.apply_patterns(reduction_loop).patterns):
+            tensor.apply_patterns_tensor_bubble_up_extract_slice()
         _, reduction_loop = structured.structured_fuse_into_containing_op(
             anytype,
             anytype,
