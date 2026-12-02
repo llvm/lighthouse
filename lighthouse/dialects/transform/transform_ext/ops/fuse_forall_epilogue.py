@@ -501,21 +501,21 @@ def _is_undefined(value):
     return isinstance(op, tensor.EmptyOp)
 
 
-def _reshape_output_slice(loop, insert, nodes, outputs, tiles):
-    """Find the old output tile slice to take from the reshaped shared output.
+def _reshape_output_slices(loop, insert, nodes, outputs, tiles):
+    """Find old output tile slices to take from the reshaped shared output.
 
-    The old shared output has undefined contents, so the slice can be replaced
-    by the matching tile of the new shared output whatever its users are. The
-    tile's destination then aliases the loop output and bufferizes in place.
+    The old shared output has undefined contents, so matching slices can use
+    the new shared output and bufferize in place regardless of their users.
     """
     if len(nodes) != 1 or not isinstance(nodes[0], tensor.ExpandShapeOp):
-        return None
+        return set()
     reshape = nodes[0]
     if outputs != [reshape.result] or reshape.src != loop.results[0]:
-        return None
+        return set()
     if not _is_undefined(loop.outputs[0]):
-        return None
+        return set()
     tile = tiles[reshape.result]
+    slices = set()
     for use in insert.dest.uses:
         candidate = use.owner.opview
         if not isinstance(candidate, tensor.ExtractSliceOp):
@@ -539,15 +539,15 @@ def _reshape_output_slice(loop, insert, nodes, outputs, tiles):
             s for s in tile.sizes if s != 1
         ]:
             continue
-        return candidate
-    return None
+        slices.add(candidate.operation)
+    return slices
 
 
 def _rewrite(loop, plan, rewriter):
     insert, tiles, nodes, operand_tiles, outputs = plan
     old_body = loop.regions[0].blocks[0]
     rank = len(loop.staticStep)
-    output_slice = _reshape_output_slice(loop, insert, nodes, outputs, tiles)
+    output_slices = _reshape_output_slices(loop, insert, nodes, outputs, tiles)
     with loop.location, ir.InsertionPoint(nodes[-1]):
         destinations = [
             tensor.EmptyOp(_shape(value), value.type.element_type).result
@@ -576,12 +576,12 @@ def _rewrite(loop, plan, rewriter):
         values[old_body.arguments[rank]] = loop.outputs[0]
         with ir.InsertionPoint(body):
             for op in list(old_body.operations)[:-1]:
-                if output_slice is not None and op.operation == output_slice.operation:
-                    values[output_slice.result] = _slice(
+                if op.operation in output_slices:
+                    values[op.result] = _slice(
                         body.arguments[rank],
                         tiles[outputs[0]],
                         ivs,
-                        result_type=output_slice.result.type,
+                        result_type=op.result.type,
                     )
                     continue
                 cloned = op.operation.clone()

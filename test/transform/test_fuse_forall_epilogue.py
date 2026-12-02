@@ -403,8 +403,17 @@ func.func @logits(%x: tensor<8x16xf32>) -> tensor<8x1x16xbf16> {
       %v = arith.truncf %a : f32 to bf16
       linalg.yield %v : bf16
     } -> tensor<8x8xbf16>
+    %out2 = tensor.extract_slice %dest[0,%o] [8,8] [1,1]
+      : tensor<8x16xbf16> to tensor<8x8xbf16>
+    %sum = linalg.generic {indexing_maps = [#id, #id],
+        iterator_types = ["parallel", "parallel"]}
+        ins(%t : tensor<8x8xbf16>) outs(%out2 : tensor<8x8xbf16>) {
+    ^bb0(%a: bf16, %b: bf16):
+      %v = arith.addf %a, %a : bf16
+      linalg.yield %v : bf16
+    } -> tensor<8x8xbf16>
     scf.forall.in_parallel {
-      tensor.parallel_insert_slice %t into %dest[0,%o] [8,8] [1,1]
+      tensor.parallel_insert_slice %sum into %dest[0,%o] [8,8] [1,1]
         : tensor<8x8xbf16> into tensor<8x16xbf16>
     }
   }
@@ -421,9 +430,11 @@ func.func @logits(%x: tensor<8x16xf32>) -> tensor<8x1x16xbf16> {
     schedule.body.operations[0].apply(module.operation)
     assert module.operation.verify()
     (loop,) = operations(module, "scf.forall")
-    (generic,) = operations(loop, "linalg.generic")
-    assert (
+    generics = operations(loop, "linalg.generic")
+    assert len(generics) == 2
+    assert all(
         generic.outputs[0].owner.opview.source == loop.regions[0].blocks[0].arguments[1]
+        for generic in generics
     )
     with schedule_boilerplate() as (schedule, sequence):
         lowering_common.vectorize(sequence.bodyTarget)
