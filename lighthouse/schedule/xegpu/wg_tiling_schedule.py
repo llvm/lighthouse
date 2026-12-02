@@ -388,9 +388,17 @@ def apply_attention_tiling(
     _, wg_loop = structured.TileUsingForallOp(
         leaf_linalg_op, tile_sizes=wg_tile
     ).results
-    _, wg_loop = structured.structured_fuse_into_containing_op(
-        anytype, anytype, producer_op=producers, containing_op=wg_loop
-    )
+    with lh_transform.foreach(producers) as producer:
+        # A fusion can expose a slice hidden behind a collapse. Bubble it up
+        # before fusing that producer so it has a use inside the workgroup loop.
+        with ir.InsertionPoint(transform.apply_patterns(wg_loop).patterns):
+            tensor.apply_patterns_tensor_bubble_up_extract_slice()
+        structured.structured_fuse_into_containing_op(
+            anytype, anytype, producer_op=producer, containing_op=wg_loop
+        )
+        transform.yield_()
+    # Do not let CSE reuse dead outer producers instead of their fused copies.
+    transform.apply_dce(func)
     lh_transform.cleanup(func)
 
     wg_loop = transform_to_flash_attention(anytype, wg_loop, reduction_tile)
