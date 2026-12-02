@@ -181,7 +181,8 @@ def generate_configs(
             ):
                 c = (wg_tile, sg_tile, k_tile, la, lb, pa, pb, transpose_a, transpose_b)
                 params = tuple_to_param_dict(M, N, K, c)
-                check_constraints(params, gpu_specs, verbose=False)
+                if not check_constraints(params, gpu_specs, verbose=False):
+                    continue
                 valid_configs.append((perf, params))
                 if verbose:
                     print_header("Valid configuration found")
