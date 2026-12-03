@@ -209,6 +209,7 @@ def apply_subgraph_tiling(
                 structured.structured_specialize(anytype, sequence.bodyTarget)
                 transform.yield_()
             transform.yield_()
+        wg_loop = transform_ext.fold_scalar_or_splat_constant(wg_loop)
         lh_transform.cleanup(wg_loop)
         transform.yield_()
     transform.apply_dce(func)
@@ -217,6 +218,7 @@ def apply_subgraph_tiling(
         producers, consumers = transform_ext.get_subgraph_ops(anchor)
         wg_tile, _ = transform_ext.infer_xegpu_elementwise_params(anchor)
         wg_loop = _tile_subgraph(anchor, producers, consumers, wg_tile)
+        wg_loop = transform_ext.fold_scalar_or_splat_constant(wg_loop)
         lh_transform.cleanup(wg_loop)
         transform.yield_()
 
