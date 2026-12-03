@@ -77,9 +77,15 @@ run("attention_3b", [32, 128], device="B70")
 # CHECK-DAG: cols = 16 : i64
 run("small_tile", [16, 32])
 
+# The requested minimum is capped by the number of tiles available.
+# CHECK-LABEL: Test: small_tile_with_minimum
+# CHECK-DAG: rows = 8 : i64
+# CHECK-DAG: cols = 16 : i64
+run("small_tile_with_minimum", [16, 32], min_threads=16)
+
 # CHECK-LABEL: Test: no_candidate
-# CHECK: infer_xegpu_prefetch_tile: no valid tiles for shape (16, 32)
-run("no_candidate", [16, 32], min_threads=16, expect_failure=True)
+# CHECK: infer_xegpu_prefetch_tile: no valid tiles for shape (7, 32)
+run("no_candidate", [7, 32], min_threads=16, expect_failure=True)
 
 # CHECK-LABEL: Test: invalid_shape
 # CHECK: infer_xegpu_prefetch_tile: shape must be positive

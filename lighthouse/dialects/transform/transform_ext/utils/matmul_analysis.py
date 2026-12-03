@@ -3,19 +3,35 @@
 import math
 
 from mlir import ir
-from mlir.dialects import linalg, memref, scf, tensor, vector, xegpu
+from mlir.dialects import arith, linalg, memref, scf, tensor, vector, xegpu
 
-from lighthouse.utils.mlir import defining_op, dim_position
+from lighthouse.utils.mlir import defining_op, dim_position, indexing_maps
 
 
 def _source_shape(value: ir.Value) -> list[int] | None:
-    """Global shape feeding `value`, found by walking to its transfer_read."""
+    """Global shape feeding `value`, excluding fixed, dropped interior dims."""
     op = defining_op(value)
     seen: set[ir.Operation] = set()
     while op is not None and op not in seen:
         seen.add(op)
         if isinstance(op.opview, vector.TransferReadOp):
-            return list(ir.ShapedType(op.operands[0].type).shape)
+            read = op.opview
+            shape = list(ir.ShapedType(read.base.type).shape)
+            results = list(read.permutation_map.value.results)
+            if all(isinstance(expr, ir.AffineDimExpr) for expr in results):
+                kept = [expr.position for expr in results]
+                dropped = [i for i in range(len(shape)) if i not in kept]
+                if (
+                    kept == sorted(set(kept))
+                    and dropped
+                    and all(
+                        0 < i < len(shape) - 1
+                        and isinstance(read.indices[i].owner, arith.ConstantOp)
+                        for i in dropped
+                    )
+                ):
+                    return [shape[i] for i in kept]
+            return shape
         if len(op.operands) == 0:
             break
         op = defining_op(op.operands[0])
@@ -83,8 +99,9 @@ def _matmul_shape_and_transpose(
 def _root_memref_shape(value: ir.Value) -> list[int]:
     """Shape of the root memref backing `value`.
 
-    Walks through rank-preserving view ops (memref.subview / cast) so a tile
-    descriptor built on a workgroup subview still reports the global shape.
+    Walks through subviews and casts to recover global shapes for workgroup
+    tiles. Preserves rank-reduced 3D views of a fixed interior dimension that
+    span the other source dimensions.
     """
     op = defining_op(value)
     seen: set[ir.Operation] = set()
@@ -94,6 +111,18 @@ def _root_memref_shape(value: ir.Value) -> list[int]:
             break
         if len(op.operands) == 0:
             break
+        if isinstance(op.opview, memref.SubViewOp):
+            source_shape = list(ir.ShapedType(op.operands[0].type).shape)
+            result_shape = list(ir.ShapedType(value.type).shape)
+            if (
+                len(source_shape) == 3
+                and len(result_shape) == 2
+                and list(op.opview.static_sizes)
+                == [source_shape[0], 1, source_shape[2]]
+                and result_shape == [source_shape[0], source_shape[2]]
+                and op.opview.static_offsets[1] != ir.ShapedType.get_dynamic_size()
+            ):
+                return result_shape
         value = op.operands[0]
         op = defining_op(value)
     return list(ir.ShapedType(value.type).shape)
@@ -230,15 +259,90 @@ def _reject_transposed_matmul(matmul: ir.OpView) -> None:
         )
 
 
+def _generic_contraction_b_weight(generic: linalg.GenericOp) -> ir.Value:
+    """2D [K, N] weight read by a generic GEMM contraction's B operand.
+
+    B is either indexed as [k, n] directly or as [m, k, n] through an identity
+    broadcast generic of a shared 2D weight, as accepted by GEMM subgraph
+    matching.
+    """
+    m, n, k = (ir.AffineExpr.get_dim(i) for i in range(3))
+    maps = indexing_maps(generic)
+    a_map, b_map, c_map = (
+        ir.AffineMap.get(3, 0, dims) for dims in ([m, k], [k, n], [m, n])
+    )
+    if maps == [a_map, b_map, c_map]:
+        weight = generic.inputs[1]
+    elif maps == [a_map, ir.AffineMap.get(3, 0, [m, k, n]), c_map]:
+        broadcast = defining_op(generic.inputs[1])
+        if broadcast is not None and isinstance(broadcast.opview, linalg.GenericOp):
+            bcast = broadcast.opview
+            batch, row, col = (ir.AffineExpr.get_dim(i) for i in range(3))
+            maps = [
+                ir.AffineMap.get(3, 0, [row, col]),
+                ir.AffineMap.get(3, 0, [batch, row, col]),
+            ]
+            if (
+                len(bcast.inputs) == 1
+                and len(bcast.outputs) == 1
+                and indexing_maps(bcast) == maps
+                and ir.ShapedType(bcast.inputs[0].type).rank == 2
+            ):
+                body = bcast.regions[0].blocks[0]
+                ops = list(body.operations)
+                if (
+                    len(ops) == 1
+                    and isinstance(ops[0], linalg.YieldOp)
+                    and list(ops[0].operands) == [body.arguments[0]]
+                ):
+                    weight = bcast.inputs[0]
+                    return weight
+        raise ValueError("generic GEMM B operand must be a broadcast 2D weight")
+    else:
+        raise ValueError("unsupported generic GEMM contraction indexing maps")
+    if ir.ShapedType(weight.type).rank != 2:
+        raise ValueError("generic GEMM B operand must be a 2D weight")
+    return weight
+
+
+def _generic_contraction_shape_and_transpose(
+    generic: linalg.GenericOp,
+) -> tuple[tuple[int, int, int], bool, bool]:
+    """Infer (M, N, K) plus transpose_a/transpose_b from an untiled generic GEMM.
+
+    Generic contractions are only analyzed before WG tiling, so operand types
+    are the global shapes. Transposes are linalg.transpose producers of A and
+    of the 2D B weight.
+    """
+    if (
+        len(generic.inputs) != 2
+        or len(generic.outputs) != 1
+        or not linalg.isa_contraction_op(generic)
+        or ir.ShapedType(generic.inputs[0].type).rank != 2
+        or ir.ShapedType(generic.outputs[0].type).rank != 2
+    ):
+        raise ValueError("unsupported generic GEMM contraction")
+    transpose_a = (
+        _first_producer_of_type(generic.inputs[0], linalg.TransposeOp) is not None
+    )
+    weight = _generic_contraction_b_weight(generic)
+    transpose_b = _first_producer_of_type(weight, linalg.TransposeOp) is not None
+    m, k = ir.ShapedType(generic.inputs[0].type).shape
+    _, n = ir.ShapedType(generic.outputs[0].type).shape
+    return (m, n, k), transpose_a, transpose_b
+
+
 def analyze_matmul_op(op: ir.OpView) -> tuple[tuple[int, int, int], bool, bool]:
     """Infer (M, N, K) and transpose_a/transpose_b from a matmul-like anchor op.
 
-    Supports linalg.matmul, vector.contract and xegpu.dpas anchor ops; other op
-    kinds will be added later.
+    Supports linalg.matmul, untiled generic GEMM contractions, vector.contract
+    and xegpu.dpas anchor ops; other op kinds will be added later.
     """
     if isinstance(op, linalg.MatmulOp):
         _reject_broadcast_matmul(op)
         return _linalg_matmul_shape_and_transpose(op)
+    elif isinstance(op, linalg.GenericOp):
+        return _generic_contraction_shape_and_transpose(op)
     elif isinstance(op, vector.ContractionOp):
         return _matmul_shape_and_transpose(op)
     elif isinstance(op, xegpu.DpasOp):
@@ -268,6 +372,10 @@ def analyze_wg_k_tile_size(op: ir.OpView) -> tuple[int, ...] | None:
         wg_tile = (m, n)
         if isinstance(op.parent.opview, scf.ForOp):
             k_tile = k
+    elif isinstance(op, linalg.GenericOp):
+        if isinstance(op.parent.opview, (scf.ForallOp, scf.ForOp)):
+            raise ValueError("tiled generic GEMM contractions are not supported")
+        return None, None
     elif isinstance(op, vector.ContractionOp):
         # Assume we are in WG loop or WG-k loop nest. The accumulator carries
         # the (M, N) tile; the reduction dim gives the K tile.

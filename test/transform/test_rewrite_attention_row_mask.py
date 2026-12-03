@@ -701,6 +701,43 @@ def test_score_producer_fusion():
 # CHECK: The same attention schedule sinks QK tiles with and without the mask
 
 
+def test_reshaped_value_producer():
+    source = SCORE_UNMASKED.replace(
+        "%v_full: tensor<16x3xf32>", "%v_full: tensor<8x1x3xf32>"
+    ).replace(
+        """  %v = tensor.extract_slice %v_full[8, 0] [8, 3] [1, 1]
+      : tensor<16x3xf32> to tensor<8x3xf32>""",
+        """  %vt_init = tensor.empty() : tensor<1x8x3xf32>
+  %vt = linalg.transpose ins(%v_full : tensor<8x1x3xf32>)
+      outs(%vt_init : tensor<1x8x3xf32>) permutation = [1, 0, 2]
+  %v = tensor.collapse_shape %vt [[0,1],[2]]
+      : tensor<1x8x3xf32> into tensor<8x3xf32>""",
+    )
+    rng = np.random.default_rng(42)
+    q = rng.normal(size=(12, 4)).astype(np.float32)
+    k = rng.normal(size=(4, 16)).astype(np.float32)
+    v = rng.normal(size=(8, 1, 3)).astype(np.float32)
+    scores = q[6:] @ k[:, 8:]
+    probabilities = np.exp(scores - scores.max(axis=1, keepdims=True))
+    expected = (probabilities / probabilities.sum(axis=1, keepdims=True)) @ v[:, 0, :]
+
+    with ir.Context(), ir.Location.unknown():
+        lh_dialects.register_and_load()
+        with schedule_boilerplate() as (schedule, sequence):
+            func = lh_transform.match_op(sequence.bodyTarget, "func.func")
+            transform_to_flash_attention(transform.AnyOpType.get(), func, [0, 2])
+            apply_registered_pass(func, "remove-dead-values")
+            transform.yield_([])
+        runner, name = compile_payload(source, schedule)
+        output = np.empty((6, 3), dtype=np.float32)
+        runner.execute(name, [q, k, v, output])
+        np.testing.assert_allclose(output, expected, rtol=2e-6, atol=1e-6)
+    print("Attention fuses a value producer through a unit-dimension reshape")
+
+
+# CHECK: Attention fuses a value producer through a unit-dimension reshape
+
+
 def test_compact_correction_layouts():
     """Project non-leading factor dimensions without changing correction precision."""
     transposed = UNMASKED.split("  // The deferred normalization")[0]
@@ -785,4 +822,5 @@ if __name__ == "__main__":
     test_numerics()
     test_separate_mask_producer()
     test_score_producer_fusion()
+    test_reshaped_value_producer()
     test_compact_correction_layouts()

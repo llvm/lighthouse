@@ -12,6 +12,9 @@ from lighthouse.schedule.builders import schedule_boilerplate
 from lighthouse.dialects.transform.transform_ext.utils.matmul_analysis import (
     analyze_matmul_op,
 )
+from lighthouse.schedule.xegpu.matmul_constraints import check_constraints
+from lighthouse.schedule.xegpu.matmul_costmodel import generate_configs
+from lighthouse.schedule.xegpu.xegpu_specs import XeGPUSpecs
 
 # Global (untiled) GEMM: M=512, N=8192, K=1024, no transpose.
 GEMM_PAYLOAD = """
@@ -69,8 +72,8 @@ def run(name, payload_str):
 # CHECK-DAG: k = 1024 : i64
 # CHECK-DAG: wg_m = 256 : i64
 # CHECK-DAG: wg_n = 256 : i64
-# CHECK-DAG: sg_m = 32 : i64
-# CHECK-DAG: sg_n = 64 : i64
+# CHECK-DAG: sg_m = 16 : i64
+# CHECK-DAG: sg_n = 128 : i64
 # CHECK-DAG: k_tile = 16 : i64
 # CHECK-DAG: load_a_m = 8 : i64
 # CHECK-DAG: load_a_k = 16 : i64
@@ -94,7 +97,7 @@ run("infer_xegpu_gemm_params", GEMM_PAYLOAD)
 # CHECK-DAG: k = 1024 : i64
 # CHECK-DAG: wg_m = 128 : i64
 # CHECK-DAG: wg_n = 128 : i64
-# CHECK-DAG: sg_m = 32 : i64
+# CHECK-DAG: sg_m = 16 : i64
 # CHECK-DAG: sg_n = 32 : i64
 # CHECK-DAG: k_tile = 16 : i64
 # CHECK-DAG: load_a_m = 16 : i64
@@ -156,3 +159,17 @@ with ir.Context(), ir.Location.unknown():
         assert analyze_matmul_op(matmul) == ((256, 128, 256), False, False)
 print("Head-merged GEMM inference stops at the rank-changing view")
 # CHECK: Head-merged GEMM inference stops at the rank-changing view
+
+specs = XeGPUSpecs.get("B70")
+for shape, transpose_a, transpose_b in (
+    ((512, 512, 1024), True, False),
+    ((8, 128256, 2048), False, True),
+    ((8, 128256, 4096), False, True),
+):
+    configs = generate_configs(
+        *shape, specs, transpose_a=transpose_a, transpose_b=transpose_b
+    )
+    assert configs
+    assert all(check_constraints(params, specs) for _, params in configs)
+print("Transposed and tiny-row GEMM candidates satisfy constraints")
+# CHECK: Transposed and tiny-row GEMM candidates satisfy constraints

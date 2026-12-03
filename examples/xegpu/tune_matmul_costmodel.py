@@ -378,6 +378,7 @@ to three phases:
         args.relu,
         not args.no_accumulate_c,
         args.truncate_c,
+        ab_type=args.ab_type,
         check_result=not args.no_check_result,
         dry_run=args.dry_run,
         max_iters=args.max_iters,

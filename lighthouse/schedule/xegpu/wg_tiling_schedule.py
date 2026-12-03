@@ -79,8 +79,12 @@ def apply_subgraph_tiling(
     """
 
     func = _prepare_iteration_spaces(func)
+    # Expansion can reintroduce singleton loops. Fold them before interpreting
+    # GEMM tiles as (M, N); cleanup also folds reshaped accumulator fills.
     with ir.InsertionPoint(transform.apply_patterns(func).patterns):
+        structured.apply_patterns_linalg_fold_unit_extent_dims_via_reshapes()
         structured.apply_patterns_linalg_swap_extract_slice_with_fill()
+    lh_transform.cleanup(func)
     kinds = ["checked_embedding", "attention", "reduction", "gemm", "elementwise"]
     func = transform_ext.prepare_subgraphs(func, kinds)
     transform_ext.tag_subgraphs(func, kinds)
@@ -144,8 +148,8 @@ def apply_subgraph_tiling(
 
     with lh_transform.foreach(_subgraph_anchors(func, "gemm")) as anchor:
         producers, consumers = transform_ext.get_subgraph_ops(anchor)
-        matmul_op = transform_ext.filter_by_name(
-            transform.merge_handles([anchor, producers]), "linalg.matmul"
+        matmul_op = transform_ext.filter_contraction_ops(
+            transform.merge_handles([anchor, producers])
         )
         params = transform_ext.infer_xegpu_gemm_params(
             matmul_op,
@@ -159,25 +163,52 @@ def apply_subgraph_tiling(
 
         wg_loop = _tile_subgraph(anchor, producers, consumers, [wg_m, wg_n])
 
-        # Trace from the tiled GEMM so its loop-carried accumulator stops
-        # traversal, leaving initialization outside the K loop.
-        wg_matmul = match(wg_loop, ops={"linalg.matmul"})
-        tiled_matmul, k_loop = structured.TileUsingForOp(
-            wg_matmul, sizes=[0, 0, k_tile]
-        ).results
-        producers = transform_ext.filter_by_name(
-            transform_ext.trace_producers(
-                tiled_matmul, scope=wg_loop, order="reverse-topological"
-            ),
-            ["linalg.generic", "linalg.transpose"],
-        )
+        # Fuse elementwise operand producers into the K loop, leaving the
+        # accumulator initialization outside it.
         anytype = transform.AnyOpType.get()
-        structured.structured_fuse_into_containing_op(
+        anyvalue = transform.AnyValueType.get()
+        wg_matmul = transform_ext.filter_contraction_ops(
+            match(wg_loop, ops={"linalg.matmul", "linalg.generic"})
+        )
+        input_producers = []
+        for index in (0, 1):
+            producer = transform.get_defining_op(
+                anytype, transform.get_operand(anyvalue, wg_matmul, [index])
+            )
+            input_producers.extend(
+                [
+                    producer,
+                    transform_ext.trace_producers(
+                        producer, scope=wg_loop, order="reverse-topological"
+                    ),
+                ]
+            )
+        operand_producers = transform_ext.filter_elementwise(
+            transform_ext.filter_by_name(
+                transform.merge_handles(input_producers, deduplicate=True),
+                ["linalg.generic", "linalg.transpose"],
+            )
+        )
+        _, k_loop = structured.TileUsingForOp(wg_matmul, sizes=[0, 0, k_tile]).results
+        _, k_loop = structured.structured_fuse_into_containing_op(
             anytype,
             anytype,
-            producer_op=producers,
+            producer_op=operand_producers,
             containing_op=k_loop,
         )
+        k_loop = transform_ext.fuse_elementwise_region(k_loop)
+        generic_contractions = transform_ext.filter_contraction_ops(
+            match(k_loop, ops={"linalg.generic"})
+        )
+        with lh_transform.foreach(generic_contractions) as generic:
+            # Fused arithmetic may have no named equivalent; keep it generic.
+            sequence = transform.SequenceOp(
+                transform.FailurePropagationMode.Suppress, [], generic
+            )
+            with ir.InsertionPoint(sequence.body):
+                structured.structured_specialize(anytype, sequence.bodyTarget)
+                transform.yield_()
+            transform.yield_()
         lh_transform.cleanup(wg_loop)
         transform.yield_()
     transform.apply_dce(func)
@@ -357,9 +388,17 @@ def apply_attention_tiling(
     _, wg_loop = structured.TileUsingForallOp(
         leaf_linalg_op, tile_sizes=wg_tile
     ).results
-    _, wg_loop = structured.structured_fuse_into_containing_op(
-        anytype, anytype, producer_op=producers, containing_op=wg_loop
-    )
+    with lh_transform.foreach(producers) as producer:
+        # A fusion can expose a slice hidden behind a collapse. Bubble it up
+        # before fusing that producer so it has a use inside the workgroup loop.
+        with ir.InsertionPoint(transform.apply_patterns(wg_loop).patterns):
+            tensor.apply_patterns_tensor_bubble_up_extract_slice()
+        structured.structured_fuse_into_containing_op(
+            anytype, anytype, producer_op=producer, containing_op=wg_loop
+        )
+        transform.yield_()
+    # Do not let CSE reuse dead outer producers instead of their fused copies.
+    transform.apply_dce(func)
     lh_transform.cleanup(func)
 
     wg_loop = transform_to_flash_attention(anytype, wg_loop, reduction_tile)

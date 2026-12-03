@@ -140,6 +140,38 @@ module {
 }
 """
 
+# A single sequence position is read across all batches. The dropped sequence
+# dimension must not contribute to M.
+VECTOR_CONTRACT_SLICED_M = """
+#map = affine_map<(d0, d1, d2) -> (d0, d2)>
+#map1 = affine_map<(d0, d1, d2) -> (d1, d2)>
+#map2 = affine_map<(d0, d1, d2) -> (d0, d1)>
+module {
+  func.func @main(%a: memref<8x256x128xbf16>, %b: memref<512x128xbf16>,
+                  %position: index) -> vector<8x256xf32> {
+    %pad = arith.constant 0.0 : bf16
+    %cst = arith.constant dense<0.0> : vector<8x256xf32>
+    %c0 = arith.constant 0 : index
+    %c255 = arith.constant 255 : index
+    %av = vector.transfer_read %a[%c0, %c255, %c0], %pad
+        {in_bounds = [true, true], permutation_map = #map}
+        : memref<8x256x128xbf16>, vector<8x32xbf16>
+    %bv = vector.transfer_read %b[%c0, %c0], %pad
+        {in_bounds = [true, true]}
+        : memref<512x128xbf16>, vector<256x32xbf16>
+    %c = vector.contract {indexing_maps = [#map, #map1, #map2],
+        iterator_types = ["parallel", "parallel", "reduction"],
+        kind = #vector.kind<add>} %av, %bv, %cst
+        : vector<8x32xbf16>, vector<256x32xbf16> into vector<8x256xf32>
+    return %c : vector<8x256xf32>
+  }
+}
+"""
+
+VECTOR_CONTRACT_DYNAMIC_POSITION = VECTOR_CONTRACT_SLICED_M.replace(
+    "%a[%c0, %c255, %c0]", "%a[%c0, %position, %c0]"
+)
+
 # xegpu.dpas at the xegpu level: operands trace back to create_nd_tdesc of the
 # global memrefs; the B operand goes through a vector.transpose.
 XEGPU_DPAS = """
@@ -178,6 +210,96 @@ XEGPU_DPAS_COLLAPSED_M = XEGPU_DPAS.replace(
     "    %ta = xegpu.create_nd_tdesc %view "
     ": memref<256x8192xbf16, strided<[8192,1]>>",
 )
+
+XEGPU_DPAS_SLICED_M = """
+module {
+  func.func @main(%a: memref<8x256x128xbf16>,
+                  %b: memref<512x128xbf16>) -> vector<8x256xf32> {
+    %cst = arith.constant dense<0.0> : vector<8x256xf32>
+    %c0 = arith.constant 0 : index
+    %view = memref.subview %a[0, 255, 0] [8, 1, 128] [1, 1, 1]
+      : memref<8x256x128xbf16>
+      to memref<8x128xbf16, strided<[32768, 1], offset: 32640>>
+    %ta = xegpu.create_nd_tdesc %view
+      : memref<8x128xbf16, strided<[32768, 1], offset: 32640>>
+      -> !xegpu.tensor_desc<8x32xbf16, #xegpu.block_tdesc_attr<boundary_check = false>>
+    %tb = xegpu.create_nd_tdesc %b : memref<512x128xbf16>
+      -> !xegpu.tensor_desc<256x32xbf16, #xegpu.block_tdesc_attr<boundary_check = false>>
+    %av = xegpu.load_nd %ta[%c0, %c0]
+      : !xegpu.tensor_desc<8x32xbf16, #xegpu.block_tdesc_attr<boundary_check = false>>
+      -> vector<8x32xbf16>
+    %bv = xegpu.load_nd %tb[%c0, %c0]
+      : !xegpu.tensor_desc<256x32xbf16, #xegpu.block_tdesc_attr<boundary_check = false>>
+      -> vector<256x32xbf16>
+    %bt = vector.transpose %bv, [1, 0] : vector<256x32xbf16> to vector<32x256xbf16>
+    %d = xegpu.dpas %av, %bt, %cst
+      : vector<8x32xbf16>, vector<32x256xbf16>, vector<8x256xf32>
+      -> vector<8x256xf32>
+    return %d : vector<8x256xf32>
+  }
+}
+"""
+
+XEGPU_DPAS_DYNAMIC_POSITION = (
+    XEGPU_DPAS_SLICED_M.replace(
+        "%b: memref<512x128xbf16>)", "%b: memref<512x128xbf16>, %position: index)"
+    )
+    .replace("%a[0, 255, 0]", "%a[0, %position, 0]")
+    .replace("offset: 32640", "offset: ?")
+)
+
+GENERIC_BROADCAST_CONTRACTION = """
+module {
+  func.func @payload(%a: tensor<8x64xf32>, %weight: tensor<512x64xf32>,
+                     %out: tensor<8x512xf32>) -> tensor<8x512xf32> {
+    %bt = tensor.empty() : tensor<64x512xf32>
+    %t = linalg.transpose ins(%weight : tensor<512x64xf32>)
+        outs(%bt : tensor<64x512xf32>) permutation = [1, 0]
+    %empty = tensor.empty() : tensor<8x64x512xf32>
+    %b = linalg.generic {
+      indexing_maps = [affine_map<(m,k,n)->(k,n)>, affine_map<(m,k,n)->(m,k,n)>],
+      iterator_types = ["parallel", "parallel", "parallel"]}
+      ins(%t : tensor<64x512xf32>) outs(%empty : tensor<8x64x512xf32>) {
+    ^bb0(%x: f32, %o: f32):
+      linalg.yield %x : f32
+    } -> tensor<8x64x512xf32>
+    %c = linalg.generic {
+      indexing_maps = [affine_map<(m,n,k)->(m,k)>,
+                       affine_map<(m,n,k)->(m,k,n)>,
+                       affine_map<(m,n,k)->(m,n)>],
+      iterator_types = ["parallel", "parallel", "reduction"]}
+      ins(%a, %b : tensor<8x64xf32>, tensor<8x64x512xf32>)
+      outs(%out : tensor<8x512xf32>) {
+    ^bb0(%x: f32, %y: f32, %acc: f32):
+      %p = arith.mulf %x, %y : f32
+      %sum = arith.addf %acc, %p : f32
+      linalg.yield %sum : f32
+    } -> tensor<8x512xf32>
+    return %c : tensor<8x512xf32>
+  }
+}
+"""
+
+GENERIC_ROW_DEPENDENT_CONTRACTION = """
+module {
+  func.func @payload(%a: tensor<8x64xf32>, %b: tensor<8x64x512xf32>,
+                     %out: tensor<8x512xf32>) -> tensor<8x512xf32> {
+    %c = linalg.generic {
+      indexing_maps = [affine_map<(m,n,k)->(m,k)>,
+                       affine_map<(m,n,k)->(m,k,n)>,
+                       affine_map<(m,n,k)->(m,n)>],
+      iterator_types = ["parallel", "parallel", "reduction"]}
+      ins(%a, %b : tensor<8x64xf32>, tensor<8x64x512xf32>)
+      outs(%out : tensor<8x512xf32>) {
+    ^bb0(%x: f32, %y: f32, %acc: f32):
+      %p = arith.mulf %x, %y : f32
+      %sum = arith.addf %acc, %p : f32
+      linalg.yield %sum : f32
+    } -> tensor<8x512xf32>
+    return %c : tensor<8x512xf32>
+  }
+}
+"""
 
 
 def find_op(op: ir.Operation, name: str):
@@ -218,6 +340,36 @@ run("linalg_matmul", MATMUL_WG_TILED, "linalg.matmul")
 # CHECK: shape=(2048, 4096, 8192) transpose_a=False transpose_b=True
 run("linalg_matmul_transpose_first", MATMUL_WG_TILED_TRANSPOSE_FIRST, "linalg.matmul")
 
+# CHECK-LABEL: Test: generic_broadcast_contraction
+# CHECK: shape=(8, 512, 64) transpose_a=False transpose_b=True
+print("Test: generic_broadcast_contraction", flush=True)
+with ir.Context(), ir.Location.unknown():
+    lh_dialects.register_and_load()
+    module = ir.Module.parse(GENERIC_BROADCAST_CONTRACTION)
+    generic = list(module.body.operations[0].body.blocks[0].operations)[-2]
+    shape, transpose_a, transpose_b = analyze_matmul_op(generic)
+    print(f"shape={shape} transpose_a={transpose_a} transpose_b={transpose_b}")
+
+# CHECK-LABEL: Test: unsupported_generic_weights
+# CHECK: generic GEMM B operand must be a broadcast 2D weight
+# CHECK-NEXT: generic GEMM B operand must be a broadcast 2D weight
+print("Test: unsupported_generic_weights", flush=True)
+non_identity_broadcast = GENERIC_BROADCAST_CONTRACTION.replace(
+    "linalg.yield %x : f32",
+    "%neg = arith.negf %x : f32\n      linalg.yield %neg : f32",
+)
+for source in (GENERIC_ROW_DEPENDENT_CONTRACTION, non_identity_broadcast):
+    with ir.Context(), ir.Location.unknown():
+        lh_dialects.register_and_load()
+        module = ir.Module.parse(source)
+        generic = list(module.body.operations[0].body.blocks[0].operations)[-2]
+        try:
+            analyze_matmul_op(generic)
+        except ValueError as error:
+            print(error)
+        else:
+            raise AssertionError("expected unsupported weights to be rejected")
+
 # CHECK-LABEL: Test: vector_contract
 # CHECK: shape=(1024, 4096, 8192) transpose_a=False transpose_b=True
 run("vector_contract", VECTOR_CONTRACT, "vector.contract")
@@ -226,6 +378,18 @@ run("vector_contract", VECTOR_CONTRACT, "vector.contract")
 # CHECK: shape=(2048, 2048, 2048) transpose_a=False transpose_b=True
 run("vector_contract_collapsed_m", VECTOR_CONTRACT_COLLAPSED_M, "vector.contract")
 
+# CHECK-LABEL: Test: vector_contract_sliced_m
+# CHECK: shape=(8, 512, 128) transpose_a=False transpose_b=True
+run("vector_contract_sliced_m", VECTOR_CONTRACT_SLICED_M, "vector.contract")
+
+# CHECK-LABEL: Test: vector_contract_dynamic_position
+# CHECK: shape=(2048, 512, 128) transpose_a=False transpose_b=True
+run(
+    "vector_contract_dynamic_position",
+    VECTOR_CONTRACT_DYNAMIC_POSITION,
+    "vector.contract",
+)
+
 # CHECK-LABEL: Test: xegpu_dpas
 # CHECK: shape=(1024, 4096, 8192) transpose_a=False transpose_b=True
 run("xegpu_dpas", XEGPU_DPAS, "xegpu.dpas")
@@ -233,3 +397,11 @@ run("xegpu_dpas", XEGPU_DPAS, "xegpu.dpas")
 # CHECK-LABEL: Test: xegpu_dpas_collapsed_m
 # CHECK: shape=(1024, 4096, 8192) transpose_a=False transpose_b=True
 run("xegpu_dpas_collapsed_m", XEGPU_DPAS_COLLAPSED_M, "xegpu.dpas")
+
+# CHECK-LABEL: Test: xegpu_dpas_sliced_m
+# CHECK: shape=(8, 512, 128) transpose_a=False transpose_b=True
+run("xegpu_dpas_sliced_m", XEGPU_DPAS_SLICED_M, "xegpu.dpas")
+
+# CHECK-LABEL: Test: xegpu_dpas_dynamic_position
+# CHECK: shape=(2048, 512, 128) transpose_a=False transpose_b=True
+run("xegpu_dpas_dynamic_position", XEGPU_DPAS_DYNAMIC_POSITION, "xegpu.dpas")
