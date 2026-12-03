@@ -3,6 +3,8 @@
 # RUN: %PYTHON %s -l 1 -b 97 --input-shapes 32x32x512x64 32x32x512x64 32x32x512x64 --dump-kernel xegpu-wg | FileCheck %s
 # RUN: %PYTHON %s -l 1 -b 23 --dump-kernel xegpu-wg | FileCheck %s --check-prefix=SOFTMAX --implicit-check-not=memref.alloc --implicit-check-not=memref.copy --implicit-check-not=gpu.alloc
 # RUN: %PYTHON %s -l 1 -b 19 --input-shapes 4096x1024 --dump-kernel xegpu-wg | FileCheck %s --check-prefix=RELU
+# RUN: %PYTHON %s -l 1 -b 20 --input-shapes 4096x1024 --dump-kernel xegpu-wg | FileCheck %s --check-prefix=LEAKY --implicit-check-not=gpu.alloc --implicit-check-not=memref.alloc --implicit-check-not=memref.copy
+# RUN: %PYTHON %s -l 2 -b 12 --dump-kernel xegpu-wg | FileCheck %s --check-prefix=GEMM-LEAKY --implicit-check-not=memref.get_global --implicit-check-not=vector.transfer_read --implicit-check-not=gpu.alloc --implicit-check-not=memref.alloc --implicit-check-not=memref.copy
 # REQUIRES: torch
 # REQUIRES: kernel_bench
 
@@ -15,6 +17,25 @@
 # RELU: gpu.func @main_kernel
 # RELU: arith.select {{.*}}vector<128x256
 # RELU: xegpu.store_nd
+# LEAKY: gpu.launch_func
+# LEAKY-NOT: gpu.launch_func
+# LEAKY: gpu.func @main_kernel
+# LEAKY-NOT: vector.transfer_read
+# LEAKY: xegpu.load_nd
+# LEAKY: arith.select
+# LEAKY: arith.select
+# LEAKY: arith.addf
+# LEAKY: xegpu.store_nd
+# LEAKY-NOT: gpu.func
+# GEMM-LEAKY: gpu.launch_func
+# GEMM-LEAKY-NOT: gpu.launch_func
+# GEMM-LEAKY: gpu.func @main_kernel
+# GEMM-LEAKY: xegpu.dpas
+# GEMM-LEAKY: arith.mulf
+# GEMM-LEAKY: arith.select
+# GEMM-LEAKY: arith.select
+# GEMM-LEAKY: xegpu.store_nd
+# GEMM-LEAKY-NOT: gpu.func
 """
 This script executes KernelBench benchmarks using the XEGPU lowering pipeline.
 
