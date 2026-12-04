@@ -386,6 +386,69 @@ def test_numerics(source=SOURCE):
 # CHECK-NEXT: Tiled subgraphs match NumPy
 
 
+def test_converging_elementwise_branches():
+    source = """
+#id = affine_map<(i,j)->(i,j)>
+func.func @payload(%x: tensor<512x512xf32>, %out: memref<512x512xf32>) {
+  %empty = tensor.empty() : tensor<512x512xf32>
+  %positive = linalg.generic {indexing_maps=[#id,#id],
+      iterator_types=["parallel","parallel"]}
+    ins(%x : tensor<512x512xf32>) outs(%empty : tensor<512x512xf32>) {
+  ^bb0(%a: f32, %o: f32):
+    %zero = arith.constant 0.0 : f32
+    %v = arith.maximumf %a, %zero : f32
+    linalg.yield %v : f32
+  } -> tensor<512x512xf32>
+  %negative = linalg.generic {indexing_maps=[#id,#id],
+      iterator_types=["parallel","parallel"]}
+    ins(%x : tensor<512x512xf32>) outs(%empty : tensor<512x512xf32>) {
+  ^bb0(%a: f32, %o: f32):
+    %zero = arith.constant 0.0 : f32
+    %slope = arith.constant 0.01 : f32
+    %v = arith.minimumf %a, %zero : f32
+    %scaled = arith.mulf %v, %slope : f32
+    linalg.yield %scaled : f32
+  } -> tensor<512x512xf32>
+  %sum = linalg.generic {indexing_maps=[#id,#id,#id],
+      iterator_types=["parallel","parallel"]}
+    ins(%positive, %negative : tensor<512x512xf32>, tensor<512x512xf32>)
+    outs(%empty : tensor<512x512xf32>) {
+  ^bb0(%a: f32, %b: f32, %o: f32):
+    %v = arith.addf %a, %b : f32
+    linalg.yield %v : f32
+  } -> tensor<512x512xf32>
+  bufferization.materialize_in_destination %sum in restrict writable %out
+    : (tensor<512x512xf32>, memref<512x512xf32>) -> ()
+  return
+}
+"""
+    module = run(source, apply_subgraph_tiling)
+    loops = [op for op in operations(module, "scf.forall") if op.name == "scf.forall"]
+    assert len(loops) == 1, str(module)
+    PassManager.parse(
+        "builtin.module(empty-tensor-to-alloc-tensor,"
+        "one-shot-bufferize{bufferize-function-boundaries "
+        "function-boundary-type-conversion=identity-layout-map},"
+        "scf-forall-to-for,buffer-deallocation-pipeline,"
+        "convert-linalg-to-loops,expand-strided-metadata,lower-affine,"
+        "convert-scf-to-cf,convert-math-to-llvm)"
+    ).run(module.operation)
+    Runner.make_function_callable(module, "payload")
+    PassManager.parse(
+        "builtin.module(finalize-memref-to-llvm,convert-to-llvm,"
+        "reconcile-unrealized-casts)"
+    ).run(module.operation)
+    x = np.random.default_rng(42).normal(size=(512, 512)).astype(np.float32)
+    output = np.empty_like(x)
+    Runner(module).execute("payload", [x, output])
+    np.testing.assert_allclose(output, np.maximum(x, 0) + 0.01 * np.minimum(x, 0))
+    print("Converging elementwise branches share a loop and match NumPy")
+
+
+# CHECK-LABEL: test_converging_elementwise_branches
+# CHECK-NEXT: Converging elementwise branches share a loop and match NumPy
+
+
 def test_mixed_reduction():
     module = run(NORMALIZED, apply_subgraph_tiling)
     loops = [op for op in operations(module, "scf.forall") if op.name == "scf.forall"]
@@ -938,6 +1001,7 @@ with ir.Context(), ir.Location.unknown():
         test_untagged,
         test_tiling,
         test_numerics,
+        test_converging_elementwise_branches,
         test_mixed_reduction,
         test_softmax_reductions,
         test_shared_normalization_input,

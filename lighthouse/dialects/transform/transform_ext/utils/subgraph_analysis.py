@@ -317,9 +317,10 @@ def _match_elementwise(
 
     The anchor is the first linalg op in block order from which all linalg
     members are reachable through producer-to-consumer edges. Its consumers
-    can then be fused forward into its tiled loop. If no single anchor covers
-    the component, match from the seed and stop at joins with another unclaimed
-    producer. Later matches treat the already claimed results as inputs.
+    can then be fused forward into its tiled loop. If no such anchor exists,
+    use a linalg sink that depends directly on all linalg members, allowing
+    its producers to be fused backward. Otherwise match from the seed and stop
+    at joins with another unclaimed producer.
 
     Args:
         op: Operation whose component to match.
@@ -375,6 +376,14 @@ def _match_elementwise(
         reached = _forward_closure(anchor, component)
         if all(o in reached for o in linalg_ops):
             return [(component, anchor)]
+    if len(component) == len(linalg_ops):
+        for anchor in reversed(linalg_ops):
+            reached = {anchor}
+            for candidate in reversed(linalg_ops):
+                if any(user in reached for user in _users(candidate)):
+                    reached.add(candidate)
+            if len(reached) == len(linalg_ops):
+                return [(component, anchor)]
     if op not in linalg_ops:
         return []
     members = {op}
