@@ -87,11 +87,16 @@ def _fold_gemm_cast_reshape(op, rewriter):
             rewriter.erase_op(reshape)
 
 
-def _isolate_producers(members, anchor):
-    """Clone externally used producers, preserving all other users."""
-    order = {op.operation: i for i, op in enumerate(anchor.block.operations)}
+def _isolate_producers(members, anchor, order):
+    """Clone externally used producers, preserving all other users.
+
+    Replaces cloned producers in members and returns whether any were cloned.
+    order maps each member to its position in the anchor's block.
+    """
+    cloned = False
+    shared = sa.shared_producers(members, anchor)
     for producer in sorted(members, key=order.__getitem__, reverse=True):
-        if producer not in sa.shared_producers(members, anchor):
+        if producer not in shared:
             continue
         with ir.InsertionPoint(producer):
             clone = producer.clone()
@@ -103,7 +108,11 @@ def _isolate_producers(members, anchor):
             ]:
                 use.owner.operands[use.operand_number] = new
         members[members.index(producer)] = clone
-    return members
+        # The original producer now uses the producers it shares with the
+        # clone, which may make them shared as well.
+        shared = sa.shared_producers(members, anchor)
+        cloned = True
+    return cloned
 
 
 def _prepare(block, kinds, rewriter):
@@ -116,14 +125,26 @@ def _prepare(block, kinds, rewriter):
         for matmul in matmuls:
             _fold_gemm_cast_reshape(matmul, rewriter)
     claimed = {op.operation for op in block.operations if sa.is_tagged(op)}
+    block_ops = order = None
     for kind in kinds:
         for op in list(block.operations):
-            block_ops = [value.operation for value in block.operations]
+            if op.operation in claimed:
+                continue
+            # Only cloning producers changes the block, so reuse its op list
+            # until then.
+            if block_ops is None:
+                block_ops = [value.operation for value in block.operations]
             for members, anchor in sa.SUBGRAPH_MATCHERS[kind](
                 op.operation, block_ops, claimed.__contains__
             ):
                 if kind != "elementwise":
-                    members = _isolate_producers(members, anchor)
+                    if order is None:
+                        order = {
+                            value.operation: i
+                            for i, value in enumerate(block.operations)
+                        }
+                    if _isolate_producers(members, anchor, order):
+                        block_ops = order = None
                 claimed.update(members)
 
 
