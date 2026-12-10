@@ -221,5 +221,7 @@ def outline(
     )
     mod = apply_registered_pass(mod, "gpu-kernel-outlining")
     transform.apply_cse(mod)
+    # Merge identical outlined GPU modules so repeated kernels are compiled once.
+    mod = transform_ext.deduplicate_gpu_modules(mod)
 
     return mod
