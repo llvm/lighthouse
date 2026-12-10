@@ -8,17 +8,16 @@
 # RUN: %PYTHON %s --dump-kernel=xegpu-wg --hidden-sizes 1024 1024 --accumulate-c | FileCheck %s
 # RUN: %PYTHON %s --dump-kernel=xegpu-wg --hidden-sizes 1024 1024 --bias --relu --accumulate-c | FileCheck %s --check-prefix=ACCUMULATE
 # CHECK: module attributes {gpu.container_module} {
-# ACCUMULATE-LABEL: gpu.func @payload_kernel(
-# ACCUMULATE: %[[ZERO0:.*]] = arith.constant dense<0.000000e+00> : vector<128x256xf32>
-# ACCUMULATE: scf.for {{.*}} iter_args({{.*}} = %[[ZERO0]])
+# The two zero-initialized layers share a kernel.
+# ACCUMULATE: gpu.launch_func @[[ZERO_KERNEL:payload_kernel[_0-9]*]]::@payload_kernel
+# ACCUMULATE-NEXT: gpu.launch_func @[[ZERO_KERNEL]]::@payload_kernel
+# ACCUMULATE-NEXT: gpu.launch_func @[[ACC_KERNEL:payload_kernel[_0-9]*]]::@payload_kernel
+# ACCUMULATE: gpu.module @[[ZERO_KERNEL]]
+# ACCUMULATE: %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : vector<128x256xf32>
+# ACCUMULATE: scf.for {{.*}} iter_args({{.*}} = %[[ZERO]])
 # ACCUMULATE: xegpu.dpas
 # ACCUMULATE: gpu.return
-# ACCUMULATE-LABEL: gpu.func @payload_kernel(
-# ACCUMULATE: %[[ZERO1:.*]] = arith.constant dense<0.000000e+00> : vector<128x256xf32>
-# ACCUMULATE: scf.for {{.*}} iter_args({{.*}} = %[[ZERO1]])
-# ACCUMULATE: xegpu.dpas
-# ACCUMULATE: gpu.return
-# ACCUMULATE-LABEL: gpu.func @payload_kernel(
+# ACCUMULATE: gpu.module @[[ACC_KERNEL]]
 # ACCUMULATE: %[[OUTPUT:.*]] = xegpu.load_nd
 # ACCUMULATE: %[[ACC:.*]] = arith.extf %[[OUTPUT]]
 # ACCUMULATE: scf.for {{.*}} iter_args({{.*}} = %[[ACC]])

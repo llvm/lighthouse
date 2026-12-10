@@ -101,7 +101,8 @@ def get_init_inputs():
 
 
 # CHECK-COUNT-9: gpu.alloc
-# CHECK-COUNT-6: gpu.func @main_kernel
+# The two RMSNorms and the K/V projections share kernels.
+# CHECK-COUNT-5: gpu.func @main_kernel
 # CHECK: gpu.func @main_kernel
 # CHECK: arith.cmpi sge
 # CHECK-NEXT: arith.select
@@ -114,10 +115,6 @@ def get_init_inputs():
 # CHECK: xegpu.dpas
 # CHECK: arith.addf
 # CHECK: xegpu.store_nd
-# CHECK: gpu.func @main_kernel
-# CHECK: vector.multi_reduction
-# CHECK: math.rsqrt
-# CHECK-NOT: xegpu.dpas
 # CHECK: gpu.func @main_kernel
 # CHECK: xegpu.dpas
 # CHECK: math.exp
