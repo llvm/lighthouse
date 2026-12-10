@@ -1,5 +1,6 @@
 """Temporary static-tensor subset of MLIR's reshape-by-expansion patterns."""
 
+from bisect import insort
 from math import prod
 
 from mlir import ir
@@ -94,7 +95,7 @@ def _build_reshape_expansion_plan(generic, operand_number, reshape) -> tuple:
     return maps, shapes, loop_groups, num_loops
 
 
-def _expand(value, shape, groups):
+def _expand(value, shape, groups, created):
     ty = value.type
     if not isinstance(ty, ir.RankedTensorType) or list(ty.shape) == shape:
         return value
@@ -107,11 +108,18 @@ def _expand(value, shape, groups):
     ):
         return producer.src
     expanded = tensor.ExpandShapeOp(expanded_type, value, groups, [], shape)
+    created.append(expanded.operation)
     return expanded.result
 
 
 def _rewrite(generic, reshape, plan, rewriter):
+    """Rewrite generic in the expanded iteration space.
+
+    Return the created candidate ops in block order; they are inserted
+    immediately before the erased generic.
+    """
     maps, shapes, loop_groups, num_loops = plan
+    created = []
     with generic.location, ir.InsertionPoint(generic):
         operands, new_maps, reassociations = [], [], []
         for value, m in zip(generic.operands, maps):
@@ -123,11 +131,12 @@ def _rewrite(generic, reshape, plan, rewriter):
                 exprs.extend(
                     ir.AffineExpr.get_dim(d) for d in loop_groups[expr.position]
                 )
-            operands.append(_expand(value, shape, groups))
+            operands.append(_expand(value, shape, groups, created))
             new_maps.append(ir.AffineMapAttr.get(ir.AffineMap.get(num_loops, 0, exprs)))
             reassociations.append(groups)
 
         expanded = opview(generic.operation.clone())
+        created.append(expanded.operation)
         for i, value in enumerate(operands):
             expanded.operands[i] = value
         if isinstance(generic, linalg.TransposeOp):
@@ -174,9 +183,17 @@ def _rewrite(generic, reshape, plan, rewriter):
         result_number = reshape.src.result_number
         rewriter.replace_op(reshape, [expanded.results[result_number]])
     rewriter.replace_op(generic, replacements)
+    return created
 
 
-def _fold_one(root, rewriter, *, preserve_input_unit_dims=False):
+def _fold_all(root, rewriter, *, preserve_input_unit_dims=False):
+    """Repeatedly fold the first foldable candidate in walk order.
+
+    A rewrite only inserts ops before the rewritten generic and changes
+    users after it, so earlier candidates keep their status. The exception
+    is a collapse skipped because it feeds a broadcast, which looks at
+    downstream users; such candidates are rechecked after each rewrite.
+    """
     candidates = []
 
     def visit(operation):
@@ -185,11 +202,24 @@ def _fold_one(root, rewriter, *, preserve_input_unit_dims=False):
             "linalg.transpose",
             "tensor.expand_shape",
         ):
-            candidates.append(operation.opview)
+            candidates.append(operation)
         return ir.WalkResult.ADVANCE
 
     root.walk(visit)
-    for candidate in candidates:
+
+    def inside(operation):
+        # Operation hashes depend on mutable operands, so avoid sets of ops.
+        parent = operation.parent
+        while parent is not None:
+            if parent.operation == root.operation:
+                return True
+            parent = parent.parent
+        return False
+
+    def try_fold(position):
+        """Return (rewritten position or None, skipped for a broadcast)."""
+        candidate = candidates[position].opview
+        skipped = False
         if isinstance(candidate, (linalg.GenericOp, linalg.TransposeOp)):
             inputs = (
                 [candidate.input]
@@ -210,29 +240,57 @@ def _fold_one(root, rewriter, *, preserve_input_unit_dims=False):
                     )
                     and _feeds_broadcast(reshape.result)
                 ):
+                    skipped = True
                     continue
                 plan = _build_reshape_expansion_plan(candidate, i, reshape)
                 if plan is not None:
-                    _rewrite(candidate, reshape, plan, rewriter)
-                    return True
+                    replace(position, candidate, reshape, plan, None)
+                    return position, skipped
+            return None, skipped
+        generic = _producer(candidate.src)
+        # Do not rewrite a producer outside the requested container.
+        if not isinstance(
+            generic, (linalg.GenericOp, linalg.TransposeOp)
+        ) or not inside(generic.operation):
+            return None, skipped
+        i = len(generic.operands) - len(generic.results) + candidate.src.result_number
+        plan = _build_reshape_expansion_plan(generic, i, candidate)
+        if plan is None:
+            return None, skipped
+        # The producer precedes its user in walk order.
+        generic_position = position - 1
+        while candidates[generic_position] != generic.operation:
+            generic_position -= 1
+        replace(generic_position, generic, candidate, plan, position)
+        return generic_position, skipped
+
+    def replace(generic_position, generic, reshape, plan, reshape_position):
+        created = _rewrite(generic, reshape, plan, rewriter)
+        if reshape_position is not None:
+            del candidates[reshape_position]
+        candidates[generic_position : generic_position + 1] = created
+
+    position = 0
+    # Sorted positions of candidates that skipped a broadcast input.
+    deferred = []
+    recheck = []
+    while True:
+        if recheck:
+            current = recheck.pop(0)
+        elif position < len(candidates):
+            current = position
+            position += 1
         else:
-            generic = _producer(candidate.src)
-            # Do not rewrite a producer outside the requested container.
-            if (
-                not isinstance(generic, (linalg.GenericOp, linalg.TransposeOp))
-                or generic not in candidates
-            ):
-                continue
-            i = (
-                len(generic.operands)
-                - len(generic.results)
-                + candidate.src.result_number
-            )
-            plan = _build_reshape_expansion_plan(generic, i, candidate)
-            if plan is not None:
-                _rewrite(generic, candidate, plan, rewriter)
-                return True
-    return False
+            return
+        rewritten, skipped = try_fold(current)
+        if rewritten is not None:
+            deferred = [d for d in deferred if d < rewritten]
+            recheck = list(deferred)
+            position = rewritten
+        elif skipped and current not in deferred:
+            insort(deferred, current)
+        elif not skipped and current in deferred:
+            deferred.remove(current)
 
 
 class FoldReshapeOpsByExpansionOp(
@@ -294,12 +352,11 @@ class FoldReshapeOpsByExpansionOp(
                     "fold_reshape_ops_by_expansion expects one func.func or builtin.module"
                 )
                 return DiagnosedSilenceableFailure.SilenceableFailure
-            while _fold_one(
+            _fold_all(
                 targets[0],
                 rewriter,
                 preserve_input_unit_dims=op.preserve_input_unit_dims.value,
-            ):
-                pass
+            )
             results.set_ops(op.result, targets)
             return DiagnosedSilenceableFailure.Success
 
