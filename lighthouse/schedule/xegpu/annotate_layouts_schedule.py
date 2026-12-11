@@ -434,7 +434,14 @@ def annotate_elementwise(gpu_func: ir.Value[transform.AnyOpType]):
         gpu_func,
         ["xegpu.dpas", "vector.contract", "vector.multi_reduction", "vector.reduction"],
     )
-    transform.match_operation_empty(unsupported)
+    # Check matched op count; match_operation_empty fails on multi-op handles
+    anyparam = transform.AnyParamType.get()
+    num_unsupported = transform.num_associations(anyparam, unsupported)
+    zero = transform.ParamConstantOp(
+        anyparam, ir.IntegerAttr.get(ir.IntegerType.get_signless(64), 0)
+    ).param
+    transform.match_param_cmpi(num_unsupported, zero, transform.MatchCmpIPredicate.eq)
+
     # Check that there's at least one store op to anchor.
     stores = lh_transform.match_op(gpu_func, ["xegpu.store_nd", "xegpu.store"])
     transform_ext.extract_handle(stores, 0, silenceable=True)

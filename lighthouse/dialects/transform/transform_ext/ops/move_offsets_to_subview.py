@@ -14,7 +14,7 @@ def get_base(op: ir.OpView) -> ir.Value:
 
 def get_vector_type(op: ir.OpView) -> ir.VectorType:
     if isinstance(op, vector.TransferReadOp):
-        return op.vector.type
+        return op.result.type
     elif isinstance(op, vector.TransferWriteOp):
         return op.valueToStore.type
     else:

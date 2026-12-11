@@ -148,6 +148,9 @@ def vectorize(
         fold_type_extensions_into_contract=True,
         disable_multi_reduction_to_contract_patterns=disable_multi_reduction_to_contract,
     )
+    # Vectorization may emit masks (e.g. for tensor.insert_slice) that are
+    # provably all-true; drop them so transfers stay unmasked.
+    payload_func = apply_registered_pass(payload_func, "eliminate-vector-masks")
 
     # Try to remove any unit dimensions that may have been introduced due to tiling (e.g. batch dim of 1)
     with ir.InsertionPoint(transform.apply_patterns(payload_func).patterns):
