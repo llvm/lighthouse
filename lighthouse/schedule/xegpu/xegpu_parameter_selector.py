@@ -2,6 +2,7 @@
 Utility to choose matmul tile size parameters for XeGPU targets.
 """
 
+import copy
 import json
 from pathlib import Path
 from .matmul_costmodel import generate_configs
@@ -62,7 +63,15 @@ def get_heuristic_params(
         raise ValueError(msg) from e
 
 
+def _as_key(tile):
+    return tuple(tile) if tile is not None else None
+
+
 class XeGPUParameterSelector:
+    # Heuristic cost-model results shared by all selector instances.
+    # The search is expensive and a model may contain many identical GEMMs.
+    _heuristic_cache: dict[tuple, dict] = {}
+
     def __init__(self, device: str | None = None, json_file: str | None = None):
         if json_file is None:
             json_file = DEFAULT_JSON_FILE
@@ -80,18 +89,35 @@ class XeGPUParameterSelector:
         fixed_wg_tile = kwargs.get("wg_tile")
         fixed_sg_tile = kwargs.get("sg_tile")
         fixed_k_tile = kwargs.get("k_tile")
+
+        def heuristic_params() -> dict:
+            cache_key = (
+                self.device,
+                tuple(shape),
+                transpose_a,
+                transpose_b,
+                _as_key(fixed_wg_tile),
+                _as_key(fixed_sg_tile),
+                fixed_k_tile,
+            )
+            cache = XeGPUParameterSelector._heuristic_cache
+            if cache_key not in cache:
+                cache[cache_key] = get_heuristic_params(
+                    shape,
+                    transpose_a,
+                    transpose_b,
+                    self.gpu_specs,
+                    fixed_wg_tile,
+                    fixed_sg_tile,
+                    fixed_k_tile,
+                )
+            # Callers own the returned dict, so the cached entry is copied.
+            return copy.deepcopy(cache[cache_key])
+
         key = (*shape, transpose_a, transpose_b)
         if key not in self.matmul_param_db:
             # not found in database, use heuristic
-            return get_heuristic_params(
-                shape,
-                transpose_a,
-                transpose_b,
-                self.gpu_specs,
-                fixed_wg_tile,
-                fixed_sg_tile,
-                fixed_k_tile,
-            )
+            return heuristic_params()
         params = self.matmul_param_db[key]
         wg_tile = (params["wg_m"], params["wg_n"])
         sg_tile = (params["sg_m"], params["sg_n"])
@@ -101,15 +127,7 @@ class XeGPUParameterSelector:
             or (fixed_k_tile is not None and params["k_tile"] != fixed_k_tile)
         ):
             # database entry does not match fixed tile sizes, use heuristic
-            return get_heuristic_params(
-                shape,
-                transpose_a,
-                transpose_b,
-                self.gpu_specs,
-                fixed_wg_tile,
-                fixed_sg_tile,
-                fixed_k_tile,
-            )
+            return heuristic_params()
         return params
 
     def get_parameters(
