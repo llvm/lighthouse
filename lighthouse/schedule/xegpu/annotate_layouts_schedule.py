@@ -401,14 +401,17 @@ def annotate_attention(
                 "force_prefetch_tile must have length 2"
             )
             prefetch_sg_data = [int_to_param(x) for x in force_prefetch_tile]
+            prefetch_sg_layout, _ = transform_ext.compute_sg_layout(
+                prefetch_shape, prefetch_sg_data
+            )
         else:
-            prefetch_sg_data = list(
-                transform_ext.infer_xegpu_prefetch_tile(prefetch_shape, device=device)
+            num_subgroups = transform_ext.compute_num_threads(wg_tile_vec, sg_tile_vec)
+            prefetch_sg_layout, prefetch_sg_data = (
+                transform_ext.infer_xegpu_prefetch_layout(
+                    prefetch_shape, num_subgroups=num_subgroups, device=device
+                )
             )
         prefetch_inst_data = list(prefetch_sg_data)
-        prefetch_sg_layout, _ = transform_ext.compute_sg_layout(
-            prefetch_shape, prefetch_sg_data
-        )
         kv_loads = transform.merge_handles([k_load, v_load])
         with lh_transform.foreach(kv_loads) as load_op:
             parent_for = transform.get_parent_op(
