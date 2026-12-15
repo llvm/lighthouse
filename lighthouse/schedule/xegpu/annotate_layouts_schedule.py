@@ -314,7 +314,7 @@ def annotate_attention(
     anyvalue = transform.AnyValueType.get()
     q_load = xegpu.get_load_op(transform.get_operand(anyvalue, qk_dpas_op, [0]))
 
-    q_load_inst_data = [16, 16]
+    q_load_inst_data = list(DPAS.A_TILE)
     if force_q_load_tile is not None:
         assert len(force_q_load_tile) == 2, "force_q_load_tile must have length 2"
         q_load_inst_data = list(force_q_load_tile)

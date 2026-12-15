@@ -63,7 +63,7 @@ class InferXeGPUAttentionParamsOp(
             target_op = target_ops[0]
             rank = ir.ShapedType(target_op.results[0].type).rank
 
-            sg_rows = 16  # TODO implement sg_rows selection heuristic
+            sg_rows = 8  # TODO implement sg_rows selection heuristic
             d_head = None
 
             if isinstance(target_op, linalg.GenericOp):

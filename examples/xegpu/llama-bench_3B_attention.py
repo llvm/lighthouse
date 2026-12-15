@@ -48,8 +48,10 @@ def get_init_inputs():
 
 
 # CHECK: gpu.func @main_kernel
+# CHECK: xegpu.load_nd
+# CHECK-SAME: sg_layout = [16, 1], sg_data = [8, 128], inst_data = [8, 16]
 # CHECK: xegpu.prefetch_nd
-# CHECK-SAME: sg_layout = [2, 4], sg_data = [16, 32], inst_data = [16, 32]
+# CHECK-SAME: sg_layout = [4, 4], sg_data = [8, 32], inst_data = [8, 32]
 # CHECK-SAME: !xegpu.tensor_desc<32x128xbf16
 # CHECK: xegpu.dpas {{.*}} vector<128x128xbf16>, vector<128x32xbf16>
 # CHECK: xegpu.dpas {{.*}} vector<128x32xbf16>, vector<32x128xbf16>
