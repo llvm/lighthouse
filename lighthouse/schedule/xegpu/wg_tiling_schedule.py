@@ -404,6 +404,15 @@ def apply_attention_tiling(
     lh_transform.cleanup(func)
 
     wg_loop = transform_to_flash_attention(anytype, wg_loop, reduction_tile)
+    # Skip fully masked key tiles and drop the mask from fully visible ones.
+    reduction_loops = match(
+        wg_loop,
+        ops=["scf.for"],
+        op_attrs={transform_ext.REDUCTION_LOOP_ATTR_NAME: ir.UnitAttr.get()},
+    )
+    with lh_transform.foreach(reduction_loops) as reduction_loop:
+        transform_ext.split_reduction_loop_by_index_mask(reduction_loop)
+        transform.yield_()
     consumers = transform_ext.match_subgraph(func, subgraph, role="epilogue")
     wg_loop = transform_ext.fuse_forall_epilogue(wg_loop, consumers)
 

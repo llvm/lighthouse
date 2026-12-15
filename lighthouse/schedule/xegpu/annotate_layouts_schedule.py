@@ -308,13 +308,11 @@ def annotate_attention(
     xegpu.set_anchor_layout(store_op, sg_layout=out_sg_layout, sg_data=out_sg_data)
 
     # Follow the DPAS operands: auxiliary loads (e.g. a mask) can precede K or V.
+    # All Q@K^T DPAS ops share the Q load ahead of the reduction loops.
     dpas_ops = lh_transform.match_op(gpu_func, "xegpu.dpas")
     qk_dpas_op = transform_ext.extract_handle(dpas_ops, 0, silenceable=True)
-    pv_dpas_op = transform_ext.extract_handle(dpas_ops, 1, silenceable=True)
     anyvalue = transform.AnyValueType.get()
     q_load = xegpu.get_load_op(transform.get_operand(anyvalue, qk_dpas_op, [0]))
-    k_load = xegpu.get_load_op(transform.get_operand(anyvalue, qk_dpas_op, [1]))
-    v_load = xegpu.get_load_op(transform.get_operand(anyvalue, pv_dpas_op, [1]))
 
     q_load_inst_data = [16, 16]
     if force_q_load_tile is not None:
@@ -327,69 +325,10 @@ def annotate_attention(
         inst_data=q_load_inst_data,
     )
 
-    xegpu.set_anchor_layout(
-        k_load,
-        sg_layout=kv_sg_layout,
-        sg_data=kv_load_sg_data,
-        order=k_load_order,
-    )
-
     v_load_inst_data = [32, 32]
     if force_v_load_tile is not None:
         assert len(force_v_load_tile) == 2, "force_v_load_tile must have length 2"
         v_load_inst_data = list(force_v_load_tile)
-    xegpu.set_anchor_layout(
-        v_load,
-        sg_layout=kv_sg_layout,
-        sg_data=kv_load_sg_data,
-        inst_data=v_load_inst_data,
-    )
-
-    # Layouts for the Q@K^T dpas:
-    # Index 0: Q layout
-    xegpu.set_anchor_layout(
-        qk_dpas_op,
-        sg_layout=out_sg_layout,
-        sg_data=out_sg_data,
-        index=0,
-    )
-    # Index 1: K^T layout
-    xegpu.set_anchor_layout(
-        qk_dpas_op,
-        sg_layout=kv_sg_layout,
-        sg_data=kt_sg_data,
-        index=1,
-    )
-    # Index 2: QK output layout
-    xegpu.set_anchor_layout(
-        qk_dpas_op,
-        sg_layout=out_sg_layout,
-        sg_data=qk_sg_data,
-        index=2,
-    )
-
-    # Layouts for the P@V dpas:
-    # Index 0: QK (attention weights) layout
-    xegpu.set_anchor_layout(
-        pv_dpas_op,
-        sg_layout=out_sg_layout,
-        sg_data=qk_sg_data,
-        index=0,
-    )
-    # Index 1: V layout
-    xegpu.set_anchor_layout(
-        pv_dpas_op,
-        sg_layout=kv_sg_layout,
-        sg_data=v_sg_data,
-        index=1,
-    )
-    # Index 2: Output layout
-    xegpu.set_anchor_layout(
-        pv_dpas_op,
-        sg_layout=out_sg_layout,
-        sg_data=out_sg_data,
-        index=2,
-    )
 
     # Only K/V loads have the [red_tile, d_head] prefetch shape; auxiliary
     # loads such as an external mask can have a different tile orientation.
@@ -412,21 +351,95 @@ def annotate_attention(
                 )
             )
         prefetch_inst_data = list(prefetch_sg_data)
-        kv_loads = transform.merge_handles([k_load, v_load])
-        with lh_transform.foreach(kv_loads) as load_op:
-            parent_for = transform.get_parent_op(
-                anytype, load_op, op_name="scf.for", allow_empty_results=True
-            )
-            with lh_transform.foreach(parent_for):
-                add_prefetch(
-                    load_op,
-                    nb_prefetch,
-                    sg_layout=prefetch_sg_layout,
-                    sg_data=prefetch_sg_data,
-                    inst_data=prefetch_inst_data,
+
+    # Each reduction loop holds one Q@K^T and one P@V DPAS op with their own
+    # K/V loads. A causal mask can split the reduction into several loops; if
+    # the reduction has a single iteration, the parent is the gpu.func itself.
+    dpas_parents = transform.get_parent_op(anytype, dpas_ops, deduplicate=True)
+    with lh_transform.foreach(dpas_parents) as dpas_parent:
+        loop_dpas_ops = lh_transform.match_op(dpas_parent, "xegpu.dpas")
+        qk_dpas_op = transform_ext.extract_handle(loop_dpas_ops, 0, silenceable=True)
+        pv_dpas_op = transform_ext.extract_handle(loop_dpas_ops, 1, silenceable=True)
+        k_load = xegpu.get_load_op(transform.get_operand(anyvalue, qk_dpas_op, [1]))
+        v_load = xegpu.get_load_op(transform.get_operand(anyvalue, pv_dpas_op, [1]))
+
+        xegpu.set_anchor_layout(
+            k_load,
+            sg_layout=kv_sg_layout,
+            sg_data=kv_load_sg_data,
+            order=k_load_order,
+        )
+        xegpu.set_anchor_layout(
+            v_load,
+            sg_layout=kv_sg_layout,
+            sg_data=kv_load_sg_data,
+            inst_data=v_load_inst_data,
+        )
+
+        # Layouts for the Q@K^T dpas:
+        # Index 0: Q layout
+        xegpu.set_anchor_layout(
+            qk_dpas_op,
+            sg_layout=out_sg_layout,
+            sg_data=out_sg_data,
+            index=0,
+        )
+        # Index 1: K^T layout
+        xegpu.set_anchor_layout(
+            qk_dpas_op,
+            sg_layout=kv_sg_layout,
+            sg_data=kt_sg_data,
+            index=1,
+        )
+        # Index 2: QK output layout
+        xegpu.set_anchor_layout(
+            qk_dpas_op,
+            sg_layout=out_sg_layout,
+            sg_data=qk_sg_data,
+            index=2,
+        )
+
+        # Layouts for the P@V dpas:
+        # Index 0: QK (attention weights) layout
+        xegpu.set_anchor_layout(
+            pv_dpas_op,
+            sg_layout=out_sg_layout,
+            sg_data=qk_sg_data,
+            index=0,
+        )
+        # Index 1: V layout
+        xegpu.set_anchor_layout(
+            pv_dpas_op,
+            sg_layout=kv_sg_layout,
+            sg_data=v_sg_data,
+            index=1,
+        )
+        # Index 2: Output layout
+        xegpu.set_anchor_layout(
+            pv_dpas_op,
+            sg_layout=out_sg_layout,
+            sg_data=out_sg_data,
+            index=2,
+        )
+
+        if nb_prefetch > 0:
+            kv_loads = transform.merge_handles([k_load, v_load])
+            with lh_transform.foreach(kv_loads) as load_op:
+                parent_for = transform.get_parent_op(
+                    anytype, load_op, op_name="scf.for", allow_empty_results=True
                 )
+                with lh_transform.foreach(parent_for):
+                    add_prefetch(
+                        load_op,
+                        nb_prefetch,
+                        sg_layout=prefetch_sg_layout,
+                        sg_data=prefetch_sg_data,
+                        inst_data=prefetch_inst_data,
+                    )
+                    transform.yield_()
                 transform.yield_()
-            transform.yield_()
+        transform.yield_()
+    if nb_prefetch > 0:
         lh_transform.cleanup(gpu_func)
 
 
