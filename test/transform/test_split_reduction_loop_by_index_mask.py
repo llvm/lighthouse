@@ -17,6 +17,7 @@ HEADER = """
 #id = affine_map<(d0, d1) -> (d0, d1)>
 #row = affine_map<(d0, d1) -> (d0)>
 #col = affine_map<(d0, d1) -> (d1)>
+#scalar = affine_map<(d0, d1) -> ()>
 #vec = affine_map<(d0) -> (d0)>
 #off = affine_map<(d0)[s0] -> (d0 + s0)>
 """
@@ -51,20 +52,29 @@ def compare(pred, lhs, rhs):
 """
 
 
-def masked_max(masked_value="0xFF80", inline_constants=False):
+def masked_max(masked_value="0xFF80", inline_constants=False, tensor_constants=False):
     """Select the bias, add it to the scores and reduce the row maximum.
 
     The select constants are defined outside the generic, as torch-mlir emits,
-    unless `inline_constants` is set.
+    unless `inline_constants` is set. With `tensor_constants`, they are 0-d
+    splat tensors passed as generic inputs, as before scalar constant folding.
     """
     constants = f"""
       %zero = arith.constant 0.0 : bf16
       %masked = arith.constant {masked_value} : bf16"""
+    maps, ins, args = "#id, #id", "%pred : tensor<8x4xi1>", "%p: i1, %out: bf16"
+    if tensor_constants:
+        constants = f"""
+      %zero_t = arith.constant dense<0.0> : tensor<bf16>
+      %masked_t = arith.constant dense<{masked_value}> : tensor<bf16>"""
+        maps = "#id, #scalar, #scalar, #id"
+        ins = "%pred, %zero_t, %masked_t : tensor<8x4xi1>, tensor<bf16>, tensor<bf16>"
+        args = "%p: i1, %zero: bf16, %masked: bf16, %out: bf16"
     return f"""{"" if inline_constants else constants}
     %bias_init = tensor.empty() : tensor<8x4xbf16>
-    %bias = linalg.generic {{indexing_maps = [#id, #id], iterator_types = ["parallel", "parallel"]}}
-        ins(%pred : tensor<8x4xi1>) outs(%bias_init : tensor<8x4xbf16>) {{
-    ^bb0(%p: i1, %out: bf16):{constants if inline_constants else ""}
+    %bias = linalg.generic {{indexing_maps = [{maps}], iterator_types = ["parallel", "parallel"]}}
+        ins({ins}) outs(%bias_init : tensor<8x4xbf16>) {{
+    ^bb0({args}):{constants if inline_constants else ""}
       %b = arith.select %p, %zero, %masked : bf16
       linalg.yield %b : bf16
     }} -> tensor<8x4xbf16>
@@ -142,6 +152,15 @@ REVERSED = loop(
     + index_generic("cols", 4, "%k")
     + compare("sle", "%rows", "%cols")
     + masked_max(),
+)
+
+#: The causal mask with the select constants as splat tensor generic inputs.
+SPLAT = loop(
+    "splat",
+    index_generic("rows", 8, "%q")
+    + index_generic("cols", 4, "%k")
+    + compare("sge", "%rows", "%cols")
+    + masked_max(tensor_constants=True),
 )
 
 #: A finite masked value does not prove masked tiles are skippable.
@@ -251,6 +270,16 @@ run(REVERSED)
 # CHECK-NOT:       arith.cmpi
 # CHECK:         } {__reduction_loop__}
 # CHECK-NEXT:    return %[[VIS]]
+
+run(SPLAT)
+# The -inf splat proves masked tiles skippable, so both split points are clamped.
+# CHECK-LABEL: func.func @splat(
+# CHECK-DAG:     %[[C32:.+]] = arith.constant 32 : index
+# CHECK:         %[[SV:.+]] = arith.minsi %{{.+}}, %[[C32]] : index
+# CHECK:         %[[SM:.+]] = arith.minsi %{{.+}}, %[[C32]] : index
+# CHECK:         scf.for
+# CHECK:         %[[N:.+]] = arith.subi %[[SM]], %[[SV]] : index
+# CHECK:         scf.for %{{.+}} = %{{.+}} to %[[N]]
 
 run(FINITE)
 # The masked range stays in the partial loop.

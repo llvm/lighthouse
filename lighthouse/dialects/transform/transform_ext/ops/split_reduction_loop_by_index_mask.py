@@ -368,6 +368,10 @@ def _float_constant(value: ir.Value) -> float | None:
     if op is None or op.name != "arith.constant":
         return None
     attr = op.attributes["value"]
+    # A splat tensor constant can feed a generic input, e.g. the select
+    # operands of a mask before they are folded to scalars.
+    if isinstance(attr, ir.DenseElementsAttr) and attr.is_splat:
+        attr = attr.get_splat_value()
     if isinstance(attr, ir.FloatAttr):
         return attr.value
     if isinstance(attr, ir.IntegerAttr):
