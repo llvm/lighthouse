@@ -325,7 +325,9 @@ def annotate_attention(
         inst_data=q_load_inst_data,
     )
 
-    v_load_inst_data = [32, 32]
+    # Load V in dpas B-operand granularity (16 reduction rows) so tiles of 16
+    # keys are valid.
+    v_load_inst_data = [16, 32]
     if force_v_load_tile is not None:
         assert len(force_v_load_tile) == 2, "force_v_load_tile must have length 2"
         v_load_inst_data = list(force_v_load_tile)

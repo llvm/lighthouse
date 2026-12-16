@@ -278,7 +278,7 @@ run("gqa", GQA_PAYLOAD)
 
 # CHECK-LABEL: Test: gqa_head_128
 # CHECK-DAG: d_head = 128 : i64
-# CHECK-DAG: reduction_tile = 32 : i64
+# CHECK-DAG: reduction_tile = 16 : i64
 run("gqa_head_128", GQA_PAYLOAD.replace("256x64", "256x128"))
 
 # CHECK-LABEL: Test: gqa_head_128_forced

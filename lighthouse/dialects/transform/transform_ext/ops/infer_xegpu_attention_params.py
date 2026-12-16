@@ -80,7 +80,9 @@ class InferXeGPUAttentionParamsOp(
                 d_head = leaf_op_result_shape[-1]
                 if d_head > 64:
                     # Use a smaller reduction tile to reduce register pressure.
-                    reduction_tile = 32
+                    # 16 keys keep the K and V tiles, the accumulator and Q
+                    # resident at once for 128-wide heads.
+                    reduction_tile = 16 if d_head == 128 else 32
 
                 # Tile every leading parallel dim (incl. the GQA group) by 1, the
                 # query-row dim by the WG row size, and leave d_head untiled.
