@@ -189,10 +189,10 @@ def _rewrite(generic, reshape, plan, rewriter):
 def _fold_all(root, rewriter, *, preserve_input_unit_dims=False):
     """Repeatedly fold the first foldable candidate in walk order.
 
-    A rewrite only inserts ops before the rewritten generic and changes
-    users after it, so earlier candidates keep their status. The exception
-    is a collapse skipped because it feeds a broadcast, which looks at
-    downstream users; such candidates are rechecked after each rewrite.
+    In a single-block region, resume at the rewritten producer and recheck
+    earlier candidates skipped because of downstream broadcasts. In a
+    multi-block region, restart the scan because users of a rewritten result
+    can precede its definition in walk order.
     """
     candidates = []
 
@@ -217,7 +217,7 @@ def _fold_all(root, rewriter, *, preserve_input_unit_dims=False):
         return False
 
     def try_fold(position):
-        """Return (rewritten position or None, skipped for a broadcast)."""
+        """Return (resume position or None, skipped for a broadcast)."""
         candidate = candidates[position].opview
         skipped = False
         if isinstance(candidate, (linalg.GenericOp, linalg.TransposeOp)):
@@ -244,8 +244,7 @@ def _fold_all(root, rewriter, *, preserve_input_unit_dims=False):
                     continue
                 plan = _build_reshape_expansion_plan(candidate, i, reshape)
                 if plan is not None:
-                    replace(position, candidate, reshape, plan, None)
-                    return position, skipped
+                    return replace(position, candidate, reshape, plan), skipped
             return None, skipped
         generic = _producer(candidate.src)
         # Do not rewrite a producer outside the requested container.
@@ -257,18 +256,24 @@ def _fold_all(root, rewriter, *, preserve_input_unit_dims=False):
         plan = _build_reshape_expansion_plan(generic, i, candidate)
         if plan is None:
             return None, skipped
-        # The producer precedes its user in walk order.
-        generic_position = position - 1
-        while candidates[generic_position] != generic.operation:
-            generic_position -= 1
-        replace(generic_position, generic, candidate, plan, position)
-        return generic_position, skipped
+        return replace(position, generic, candidate, plan), skipped
 
-    def replace(generic_position, generic, reshape, plan, reshape_position):
+    def replace(position, generic, reshape, plan):
+        producer = generic.operation
+        if isinstance(reshape, tensor.ExpandShapeOp):
+            # Delete first so the producer index stays valid in either order.
+            # Search nearby predecessors first on large straight-line graphs.
+            del candidates[position]
+            for i in range(position - 1, -1, -1):
+                if candidates[i] == producer:
+                    position = i
+                    break
+            else:
+                position = candidates.index(producer, position)
+        resume = 0 if len(producer.block.region.blocks) > 1 else position
         created = _rewrite(generic, reshape, plan, rewriter)
-        if reshape_position is not None:
-            del candidates[reshape_position]
-        candidates[generic_position : generic_position + 1] = created
+        candidates[position : position + 1] = created
+        return resume
 
     position = 0
     # Sorted positions of candidates that skipped a broadcast input.
@@ -282,11 +287,11 @@ def _fold_all(root, rewriter, *, preserve_input_unit_dims=False):
             position += 1
         else:
             return
-        rewritten, skipped = try_fold(current)
-        if rewritten is not None:
-            deferred = [d for d in deferred if d < rewritten]
+        resume, skipped = try_fold(current)
+        if resume is not None:
+            deferred = [d for d in deferred if d < resume]
             recheck = list(deferred)
-            position = rewritten
+            position = resume
         elif skipped and current not in deferred:
             insort(deferred, current)
         elif not skipped and current in deferred:

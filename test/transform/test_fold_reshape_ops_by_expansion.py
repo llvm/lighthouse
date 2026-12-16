@@ -263,6 +263,43 @@ def test_named_transpose():
 # CHECK: Expansion preserves named transposes and updates their permutations
 
 
+def test_reversed_block_order():
+    # The defining block dominates its users but comes last in walk order.
+    source = """
+func.func @reversed(%x: tensor<2x3x4xf32>) -> (tensor<6x4xf32>, tensor<4x2x3xf32>) {
+  cf.br ^producer
+^users:
+  %dest = tensor.empty() : tensor<6x4xf32>
+  %other = linalg.transpose ins(%t : tensor<4x6xf32>)
+    outs(%dest : tensor<6x4xf32>) permutation = [1,0]
+  %expanded = tensor.expand_shape %u [[0],[1,2]] output_shape [4,2,3]
+    : tensor<4x6xf32> into tensor<4x2x3xf32>
+  return %other, %expanded : tensor<6x4xf32>, tensor<4x2x3xf32>
+^producer:
+  %flat = tensor.collapse_shape %x [[0,1],[2]] : tensor<2x3x4xf32> into tensor<6x4xf32>
+  %empty = tensor.empty() : tensor<4x6xf32>
+  %t = linalg.transpose ins(%flat : tensor<6x4xf32>)
+    outs(%empty : tensor<4x6xf32>) permutation = [1,0]
+  %u = linalg.transpose ins(%flat : tensor<6x4xf32>)
+    outs(%empty : tensor<4x6xf32>) permutation = [1,0]
+  cf.br ^users
+}
+"""
+    with ir.Context(), ir.Location.unknown():
+        lh_dialects.register_and_load()
+        module = apply(source, cleanup=False)
+        user, first, second = operations(module, "linalg.transpose")
+        (ret,) = operations(module, "func.return")
+        assert ret.operands[1] == second.results[0]
+        # Folding %flat into %t exposes a collapse at the already visited user.
+        assert user.input == first.results[0]
+        assert list(user.results[0].type.shape) == [2, 3, 4]
+    print("Reshape folding handles users before producers in block order")
+
+
+# CHECK: Reshape folding handles users before producers in block order
+
+
 def test_input_unit_dims():
     with ir.Context(), ir.Location.unknown():
         lh_dialects.register_and_load()
@@ -466,6 +503,7 @@ if __name__ == "__main__":
     test_structure()
     test_unsupported()
     test_named_transpose()
+    test_reversed_block_order()
     test_input_unit_dims()
     test_scheduling_metadata_is_opaque()
     test_numerics()
