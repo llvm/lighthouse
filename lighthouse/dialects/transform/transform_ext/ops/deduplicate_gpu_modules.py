@@ -29,14 +29,15 @@ def _structural_key(gpu_module: ir.Operation) -> str:
 class DeduplicateGpuModulesOp(
     TransformExtensionDialect.Operation, name="deduplicate_gpu_modules"
 ):
-    """Merge structurally identical `gpu.module`s in the target modules.
+    """Merge structurally identical `gpu.module`s containing only `gpu.func`s.
 
     `gpu-kernel-outlining` creates one `gpu.module` per launch, so repeated
-    layers produce many identical kernels. For each set of identical modules,
-    the first one is kept, every symbol reference to the others (for example
-    `gpu.launch_func @dup::@kernel`) is redirected to it, and the others are
-    erased. Modules are compared by their full IR excluding their own symbol
-    name and locations, so only exact duplicates are merged.
+    layers produce many identical kernels. Modules with other top-level ops
+    are kept distinct because globals can own independent storage.
+
+    Compare the full IR of eligible modules except for their own symbol names
+    and locations. Keep the first copy, redirect all symbol references (such as
+    `gpu.launch_func @dup::@kernel`) to it, and erase the duplicates.
 
     Returns the target modules.
     """
@@ -58,6 +59,11 @@ class DeduplicateGpuModulesOp(
                 duplicates: list[tuple[ir.Operation, str]] = []
                 for child in target.regions[0].blocks[0].operations:
                     if not isinstance(child, gpu.GPUModuleOp):
+                        continue
+                    if not all(
+                        isinstance(member, gpu.GPUFuncOp)
+                        for member in child.bodyRegion.blocks[0].operations
+                    ):
                         continue
                     child = child.operation
                     name = ir.StringAttr(child.attributes["sym_name"]).value

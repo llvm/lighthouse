@@ -71,3 +71,42 @@ module attributes {{gpu.container_module}} {{
 # CHECK: arith.mulf
 # CHECK-NOT: gpu.module
 run("deduplicate_gpu_modules", DUPLICATE_KERNELS)
+
+
+def counter_module(name):
+    return f"""
+  gpu.module @{name} {{
+    memref.global "private" @counter : memref<i32> = dense<0>
+    gpu.func @increment() kernel {{
+      %counter = memref.get_global @counter : memref<i32>
+      %value = memref.load %counter[] : memref<i32>
+      %one = arith.constant 1 : i32
+      %next = arith.addi %value, %one : i32
+      memref.store %next, %counter[] : memref<i32>
+      gpu.return
+    }}
+  }}"""
+
+
+INDEPENDENT_COUNTERS = f"""
+module attributes {{gpu.container_module}} {{
+  func.func @main() {{
+    %c1 = arith.constant 1 : index
+    gpu.launch_func @first::@increment blocks in (%c1, %c1, %c1) threads in (%c1, %c1, %c1)
+    gpu.launch_func @second::@increment blocks in (%c1, %c1, %c1) threads in (%c1, %c1, %c1)
+    return
+  }}
+  {counter_module("first")}
+  {counter_module("second")}
+}}
+"""
+
+
+# CHECK-LABEL: Test: independent_counters
+# CHECK: gpu.launch_func @first::@increment
+# CHECK: gpu.launch_func @second::@increment
+# CHECK: gpu.module @first {
+# CHECK: memref.global "private" @counter
+# CHECK: gpu.module @second {
+# CHECK: memref.global "private" @counter
+run("independent_counters", INDEPENDENT_COUNTERS)
