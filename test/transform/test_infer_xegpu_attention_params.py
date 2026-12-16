@@ -280,7 +280,7 @@ run("gqa", GQA_PAYLOAD)
 # CHECK-DAG: d_head = 128 : i64
 # CHECK-DAG: reduction_tile = 16 : i64
 # CHECK: scf.forall
-# CHECK-SAME: in (2, 3, 5, 4)
+# CHECK-SAME: in (2, 3, 5, 8)
 run("gqa_head_128", GQA_PAYLOAD.replace("256x64", "256x128"))
 
 # CHECK-LABEL: Test: gqa_head_128_forced
