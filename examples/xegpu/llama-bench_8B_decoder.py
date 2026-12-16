@@ -94,9 +94,9 @@ def get_init_inputs():
 # CHECK: gpu.func @main_kernel({{.*}}memref<2048x4096xbf16>{{.*}}memref<512x128xbf16>{{.*}}memref<4x8x4x512x128xbf16>
 # CHECK: gpu.func @main_kernel({{.*}}memref<2048x1024xbf16>{{.*}}memref<512x128xbf16>{{.*}}memref<4x8x512x128xbf16>
 # CHECK: gpu.func @main_kernel({{.*}}memref<4x8x4x512x128xbf16>{{.*}}memref<4x8x512x128xbf16>
-# CHECK: xegpu.dpas {{.*}} vector<128x128xbf16>, vector<128x16xbf16>
-# CHECK: xegpu.dpas {{.*}} vector<128x16xbf16>, vector<16x128xbf16>
-# CHECK: xegpu.store_nd {{.*}} vector<128x128xbf16>
+# CHECK: xegpu.dpas {{.*}} vector<64x128xbf16>, vector<128x16xbf16>
+# CHECK: xegpu.dpas {{.*}} vector<64x16xbf16>, vector<16x128xbf16>
+# CHECK: xegpu.store_nd {{.*}} vector<64x128xbf16>
 # CHECK: gpu.func @main_kernel({{.*}}memref<4096x4096xbf16>
 # CHECK: gpu.func @main_kernel({{.*}}memref<14336x4096xbf16>{{.*}}memref<4x512x14336xbf16>
 # CHECK: gpu.func @main_kernel({{.*}}memref<14336x4096xbf16>{{.*}}memref<4x512x14336xbf16>

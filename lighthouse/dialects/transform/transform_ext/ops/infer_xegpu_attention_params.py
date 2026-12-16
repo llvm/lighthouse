@@ -83,6 +83,9 @@ class InferXeGPUAttentionParamsOp(
                     # 16 keys keep the K and V tiles, the accumulator and Q
                     # resident at once for 128-wide heads.
                     reduction_tile = 16 if d_head == 128 else 32
+                    # Short row blocks leave less of the causal diagonal block
+                    # masked; each subgroup still owns 8 query rows.
+                    wg_rows = 64
 
                 # Tile every leading parallel dim (incl. the GQA group) by 1, the
                 # query-row dim by the WG row size, and leave d_head untiled.
