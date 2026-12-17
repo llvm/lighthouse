@@ -97,15 +97,15 @@ def masked_max(masked_value="0xFF80", inline_constants=False, tensor_constants=F
 """
 
 
-def loop(name, body):
+def loop(name, body, upper=32):
     return (
         HEADER
         + f"""
 func.func @{name}(%q: index, %scores: tensor<8x4xf32>, %init: tensor<8xf32>) -> tensor<8xf32> {{
   %c0 = arith.constant 0 : index
   %c4 = arith.constant 4 : index
-  %c32 = arith.constant 32 : index
-  %r = scf.for %k = %c0 to %c32 step %c4 iter_args(%acc = %init) -> (tensor<8xf32>) {{
+  %ub = arith.constant {upper} : index
+  %r = scf.for %k = %c0 to %ub step %c4 iter_args(%acc = %init) -> (tensor<8xf32>) {{
 {body}
     scf.yield %max : tensor<8xf32>
   }} {{__reduction_loop__}}
@@ -116,13 +116,16 @@ func.func @{name}(%q: index, %scores: tensor<8x4xf32>, %init: tensor<8xf32>) -> 
 
 
 #: The manual causal mask ``q + i >= k + j``.
-CAUSAL = loop(
-    "causal",
+CAUSAL_BODY = (
     index_generic("rows", 8, "%q")
     + index_generic("cols", 4, "%k")
     + compare("sge", "%rows", "%cols")
-    + masked_max(),
+    + masked_max()
 )
+CAUSAL = loop("causal", CAUSAL_BODY)
+
+# At q = 0, k = 8 is masked but k = 128 wraps to -128 and is visible again.
+NARROW = loop("narrow", CAUSAL_BODY.replace("i64", "i8"), upper=256)
 
 #: The `is_causal` form ``(k + j) - (q + i) <= 0`` in a single generic.
 IS_CAUSAL = loop(
@@ -235,6 +238,14 @@ run(CAUSAL)
 # CHECK:           arith.cmpi sge
 # CHECK:         } {__reduction_loop__}
 # CHECK-NEXT:    return %[[PART]]
+
+run(NARROW)
+# CHECK-LABEL: func.func @narrow(
+# CHECK:         %[[UB:.+]] = arith.constant 256 : index
+# CHECK-NEXT:    %[[RESULT:.+]] = scf.for %{{.+}} = %{{.+}} to %[[UB]] step
+# CHECK:           arith.cmpi sge, {{.*}} : i8
+# CHECK:         } {__reduction_loop__}
+# CHECK-NEXT:    return %[[RESULT]]
 
 run(IS_CAUSAL)
 # CHECK-LABEL: func.func @is_causal(

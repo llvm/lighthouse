@@ -26,8 +26,10 @@ class SplitReductionLoopByIndexMaskOp(
     linear in the loop induction variable ``k`` with coefficient +1 or -1, plus
     loop-invariant integers and iteration indices of the generic. Indices may
     be traced through ``linalg.index``, ``affine.apply``, integer arithmetic,
-    casts, and all-parallel ``linalg.generic`` producers. For example, the
-    causal mask ``row + q >= col + k`` is linear in ``k``.
+    lossless signed casts, and all-parallel ``linalg.generic`` producers.
+    For example, the causal mask ``row + q >= col + k`` is linear in ``k``.
+    Tracing stops at potentially narrowing casts because wraparound can make
+    the predicate non-monotone.
 
     The predicate then holds for a whole tile on a contiguous range of
     iterations, called visible, and fails for a whole tile on another range,
@@ -147,6 +149,15 @@ def _integer_constant(value: ir.Value) -> int | None:
     return ir.IntegerAttr(op.attributes["value"]).value
 
 
+def _is_lossless_index_cast(src: ir.Type, dst: ir.Type) -> bool:
+    """Require the signed value to survive on both 32- and 64-bit index targets."""
+    if isinstance(src, ir.IndexType) and isinstance(dst, ir.IntegerType):
+        return dst.width >= 64
+    if isinstance(src, ir.IntegerType) and isinstance(dst, ir.IndexType):
+        return src.width <= 32
+    return False
+
+
 class _Tracer:
     """Express integer values as linear forms over the mask generic's indices."""
 
@@ -186,7 +197,10 @@ class _Tracer:
             if dim_map is None:
                 return None
             return dim_map[ir.IntegerAttr(op.attributes["dim"]).value]
-        if name in ("arith.index_cast", "arith.extsi"):
+        if name == "arith.extsi" or (
+            name == "arith.index_cast"
+            and _is_lossless_index_cast(operands[0].type, value.type)
+        ):
             return self.trace(operands[0], generic, dim_map)
         if name in ("arith.addi", "arith.subi", "arith.muli"):
             lhs = self.trace(operands[0], generic, dim_map)
