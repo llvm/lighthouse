@@ -14,6 +14,7 @@ after preparation has isolated shared producers.
 """
 
 from collections.abc import Callable, Iterable
+from heapq import heappop, heappush
 
 from mlir import ir
 from mlir.dialects import linalg, tensor
@@ -49,7 +50,8 @@ _DATA_MOVEMENT_OPS = (
 
 
 def subgraph_id(op: ir.Operation | ir.OpView) -> int | None:
-    attrs = opview(op).operation.attributes
+    # Avoid opview(): building an OpView is expensive and this runs per op.
+    attrs = op.operation.attributes
     if SUBGRAPH_ID_ATTR_NAME not in attrs:
         return None
     return ir.IntegerAttr(attrs[SUBGRAPH_ID_ATTR_NAME]).value
@@ -210,17 +212,19 @@ def _match_gemm(
     if is_claimed(op) or not _is_gemm_contraction(op, block_ops, is_claimed):
         return []
     members = [op]
+    member_set = {op}
     anchor = op
 
-    root_position = block_ops.index(op)
+    order = {value: i for i, value in enumerate(block_ops)}
+    root_position = order[op]
 
     def available_input(value):
         producer = _producer(value)
         if (
             producer is None
-            or producer in members
-            or producer not in block_ops
-            or block_ops.index(producer) <= root_position
+            or producer in member_set
+            or producer not in order
+            or order[producer] <= root_position
         ):
             return True
         if not is_claimed(producer) and _is_elementwise_linalg(producer):
@@ -246,21 +250,34 @@ def _match_gemm(
             break
         user = uses[0].owner.operation
         if (
-            user not in block_ops
+            user not in order
             or is_claimed(user)
             or not _is_elementwise_linalg(user)
             or not available(user)
         ):
             break
         members.append(user)
+        member_set.add(user)
         anchor = user
 
-    for user in block_ops[block_ops.index(anchor) + 1 :]:
-        if is_claimed(user) or not any(
-            _producer(value) in members
-            for value in user.operands
-            if _producer(value) is not None
-        ):
+    # Visit only users of members, in block order so joins see all earlier
+    # branches before deciding whether their inputs are available.
+    pending = []
+    seen = set()
+    anchor_position = order[anchor]
+
+    def enqueue_users(member):
+        for user in _users(member):
+            position = order.get(user)
+            if position is not None and position > anchor_position and user not in seen:
+                seen.add(user)
+                heappush(pending, position)
+
+    for member in members:
+        enqueue_users(member)
+    while pending:
+        user = block_ops[heappop(pending)]
+        if is_claimed(user):
             continue
         if _is_elementwise_linalg(user) and isinstance(user.opview, linalg.GenericOp):
             eligible = True
@@ -275,6 +292,8 @@ def _match_gemm(
             eligible = False
         if eligible and available(user):
             members.append(user)
+            member_set.add(user)
+            enqueue_users(user)
 
     worklist = list(members)
     while worklist:
@@ -283,23 +302,27 @@ def _match_gemm(
             producer = _producer(value)
             if (
                 producer is None
-                or producer not in block_ops
-                or producer in members
+                or producer not in order
+                or producer in member_set
                 or is_claimed(producer)
                 or not _is_elementwise_linalg(producer)
             ):
                 continue
             members.append(producer)
+            member_set.add(producer)
             worklist.append(producer)
     return [(members, anchor)]
 
 
 def _forward_closure(root: ir.Operation, members: list) -> list:
+    members = set(members)
     reached = [root]
+    visited = {root}
     worklist = [root]
     while worklist:
         for user in _users(worklist.pop()):
-            if user in members and user not in reached:
+            if user in members and user not in visited:
+                visited.add(user)
                 reached.append(user)
                 worklist.append(user)
     return reached
@@ -310,7 +333,7 @@ def _match_elementwise(
 ) -> list[tuple[list, ir.Operation]]:
     """Match the elementwise subgraph containing op in the operation block.
 
-    A subgraph is a connected component of unclaimed elementwise linalg ops
+    Find the seed's connected component of unclaimed elementwise linalg ops
     and their downstream reshapes, slices and concats within block_ops.
     Data movement ops without an unclaimed elementwise linalg producer are
     excluded, so shared input views do not merge independent computations.
@@ -318,7 +341,7 @@ def _match_elementwise(
     The anchor is the first linalg op in block order from which all linalg
     members are reachable through producer-to-consumer edges. Its consumers
     can then be fused forward into its tiled loop. If no such anchor exists,
-    use a linalg sink that depends directly on all linalg members, allowing
+    use a linalg sink that depends on all linalg members, allowing
     its producers to be fused backward. Otherwise match from the seed and stop
     at joins with another unclaimed producer.
 
@@ -335,28 +358,39 @@ def _match_elementwise(
         otherwise an empty list.
     """
 
-    if is_claimed(op):
+    if is_claimed(op) or not (
+        _is_elementwise_linalg(op) or isinstance(op.opview, _DATA_MOVEMENT_OPS)
+    ):
         return []
 
-    block_set = set(block_ops)
-    candidates = {
-        o for o in block_ops if not is_claimed(o) and _is_elementwise_linalg(o)
-    }
-    worklist = list(candidates)
-    while worklist:
-        for user in _users(worklist.pop()):
-            if (
-                user in block_set
-                and user not in candidates
-                and not is_claimed(user)
-                and isinstance(user.opview, _DATA_MOVEMENT_OPS)
-            ):
-                candidates.add(user)
-                worklist.append(user)
+    order = {o: i for i, o in enumerate(block_ops)}
+    component_set: set[ir.Operation] = set()
+    rejected: set[ir.Operation] = set()
 
-    if op not in candidates:
+    def is_candidate(value: ir.Operation) -> bool:
+        # A view is eligible only if it can trace back to unclaimed linalg
+        # computation through other eligible views.
+        pending = [value]
+        seen = {value}
+        while pending:
+            current = pending.pop()
+            if current in component_set:
+                return True
+            if current in rejected or current not in order or is_claimed(current):
+                continue
+            if _is_elementwise_linalg(current):
+                return True
+            if isinstance(current.opview, _DATA_MOVEMENT_OPS):
+                for producer in map(_producer, current.operands):
+                    if producer is not None and producer not in seen:
+                        seen.add(producer)
+                        pending.append(producer)
+        rejected.add(value)
+        return False
+
+    if not is_candidate(op):
         return []
-    component = [op]
+    component_set.add(op)
     worklist = [op]
     while worklist:
         current = worklist.pop()
@@ -364,13 +398,10 @@ def _match_elementwise(
             p for p in map(_producer, current.operands) if p is not None
         ]
         for neighbor in neighbors:
-            if neighbor not in component and neighbor in candidates:
-                component.append(neighbor)
+            if neighbor not in component_set and is_candidate(neighbor):
+                component_set.add(neighbor)
                 worklist.append(neighbor)
-    order = {o: i for i, o in enumerate(block_ops)}
-    if any(o not in order for o in component):
-        return []
-    component.sort(key=order.__getitem__)
+    component = sorted(component_set, key=order.__getitem__)
     linalg_ops = [o for o in component if _is_linalg(o)]
     for anchor in linalg_ops:
         reached = _forward_closure(anchor, component)
@@ -388,7 +419,11 @@ def _match_elementwise(
         return []
     members = {op}
     for candidate in component:
-        producers = {_producer(value) for value in candidate.operands} & candidates
+        producers = {
+            producer
+            for producer in map(_producer, candidate.operands)
+            if producer in component_set
+        }
         if producers & members and producers <= members:
             members.add(candidate)
     return [([candidate for candidate in component if candidate in members], op)]
@@ -423,16 +458,18 @@ def _match_reduction(
         otherwise an empty list.
     """
     if (
-        not isinstance(op.opview, linalg.GenericOp)
+        is_claimed(op)
+        or not isinstance(op.opview, linalg.GenericOp)
         or not is_reduction_op(op)
         or is_contraction_op(op)
-        or is_claimed(op)
     ):
         return []
 
+    block_set = set(block_ops)
+
     def candidate(value):
         return (
-            value in block_ops
+            value in block_set
             and not is_claimed(value)
             and (
                 _is_elementwise_linalg(value)
@@ -444,11 +481,18 @@ def _match_reduction(
             )
         )
 
-    members = _forward_closure(op, [value for value in block_ops if candidate(value)])
+    # Inspect only reachable consumers, not every operation for each reduction.
+    members = {op}
+    worklist = [op]
+    while worklist:
+        for user in _users(worklist.pop()):
+            if user not in members and candidate(user):
+                members.add(user)
+                worklist.append(user)
     changed = True
     while changed:
         changed = False
-        for current in list(members):
+        for current in members.copy():
             for value in current.operands:
                 producer = _producer(value)
                 if (
@@ -460,7 +504,7 @@ def _match_reduction(
                         or isinstance(producer.opview, linalg.FillOp)
                     )
                 ):
-                    members.append(producer)
+                    members.add(producer)
                     changed = True
     sinks = [
         member for member in members if not any(u in members for u in _users(member))
@@ -476,20 +520,22 @@ def _match_reduction(
     ):
         return []
     order = {value: i for i, value in enumerate(block_ops)}
-    members.sort(key=order.__getitem__)
+    members = sorted(members, key=order.__getitem__)
     return [(members, anchor)]
 
 
 def _contains(op, names):
-    found = []
+    found = False
 
     def visit(inner):
+        nonlocal found
         if inner.name in names:
-            found.append(inner)
+            found = True
+            return ir.WalkResult.INTERRUPT
         return ir.WalkResult.ADVANCE
 
     op.walk(visit)
-    return bool(found)
+    return found
 
 
 def _match_attention(root, block_ops, is_claimed=is_tagged):
@@ -532,11 +578,12 @@ def _match_attention(root, block_ops, is_claimed=is_tagged):
         "tensor.insert_slice",
         "linalg.transpose",
     }
-    members, worklist = [root], [root]
+    order = {value: i for i, value in enumerate(block_ops)}
+    members, worklist = {root}, [root]
     while worklist:
         for user in _users(worklist.pop()):
             if (
-                user in block_ops
+                user in order
                 and user not in members
                 and not is_claimed(user)
                 and (
@@ -544,7 +591,7 @@ def _match_attention(root, block_ops, is_claimed=is_tagged):
                     or user.name in movement
                 )
             ):
-                members.append(user)
+                members.add(user)
                 worklist.append(user)
     if sum(is_contraction_op(o) for o in members) != 2:
         return []
@@ -600,17 +647,18 @@ def _match_attention(root, block_ops, is_claimed=is_tagged):
             producer = _producer(value)
             if (
                 producer is not None
-                and producer in block_ops
+                and producer in order
                 and producer not in members
                 and prologue(producer)
             ):
-                members.append(producer)
+                members.add(producer)
                 worklist.append(producer)
-    members.sort(key=block_ops.index)
+    members = sorted(members, key=order.__getitem__)
+    member_set = set(members)
     anchor = sink
     while anchor.name in movement:
         source = _producer(anchor.operands[0])
-        if source is None or source not in members:
+        if source is None or source not in member_set:
             break
         anchor = source
     return [(members, anchor)]
@@ -645,6 +693,8 @@ def tag_subgraphs(block: ir.Block, kinds: Iterable[str]) -> list[ir.Operation]:
     groups = []
     for kind in kinds:
         for op in block_ops:
+            if op in claimed:
+                continue
             for members, anchor in SUBGRAPH_MATCHERS[kind](
                 op, block_ops, claimed.__contains__
             ):
@@ -676,12 +726,14 @@ def shared_producers(members: list, anchor: ir.Operation) -> list[ir.Operation]:
     do not request producer recomputation.
     """
     consumers = set(_forward_closure(anchor, members))
+    member_set = set(members)
     return [
         op
         for op in members
         if op not in consumers
         and any(
-            _ancestor_in_block(user, anchor.block) not in members for user in _users(op)
+            _ancestor_in_block(user, anchor.block) not in member_set
+            for user in _users(op)
         )
     ]
 

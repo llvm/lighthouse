@@ -77,7 +77,8 @@ def get_init_inputs():
 
 # CHECK-COUNT-6: gpu.alloc
 # CHECK-NOT: gpu.alloc
-# CHECK-COUNT-6: gpu.func @main_kernel
+# The K/V projections share a kernel.
+# CHECK-COUNT-5: gpu.func @main_kernel
 # CHECK: gpu.func @main_kernel
 # CHECK: arith.cmpi sge
 # CHECK-NEXT: arith.select

@@ -10,6 +10,7 @@ from .ops.get_tile_sizes import get_tile_sizes
 from .ops.param_cmp_eq import param_cmp_eq
 from .ops.replace import replace
 from .ops.convert_func_results_to_args import convert_func_results_to_args
+from .ops.deduplicate_gpu_modules import deduplicate_gpu_modules
 from .ops.narrow_vector_contract_operands import narrow_vector_contract_operands
 from .ops.emit_definite_failure import emit_definite_failure
 from .ops.expand_output_destination import expand_output_destination
@@ -75,6 +76,7 @@ __all__ = [
     "compute_num_threads",
     "compute_sg_layout",
     "convert_func_results_to_args",
+    "deduplicate_gpu_modules",
     "emit_definite_failure",
     "expand_bool_to_float",
     "expand_output_destination",

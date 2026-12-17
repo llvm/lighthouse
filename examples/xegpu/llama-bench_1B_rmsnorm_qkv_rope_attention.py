@@ -6,9 +6,7 @@
 # CHECK: gpu.func @main_kernel
 # CHECK: math.rsqrt
 # CHECK-NOT: xegpu.dpas
-# CHECK: gpu.func @main_kernel
-# CHECK: xegpu.dpas
-# CHECK-NOT: vector.multi_reduction
+# The K/V projections share a kernel.
 # CHECK: gpu.func @main_kernel
 # CHECK: xegpu.dpas
 # CHECK-NOT: vector.multi_reduction

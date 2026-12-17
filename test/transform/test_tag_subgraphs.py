@@ -63,6 +63,30 @@ def test():
 test()
 
 
+def test_gemm_matching_is_local():
+    with ir.Context(), ir.Location.unknown():
+        lh_dialects.register_and_load()
+        payload = ir.Module.parse(PAYLOAD)
+        block = payload.body.operations[0].regions[0].blocks[0]
+        ops = [op.operation for op in block.operations]
+        root = next(op for op in ops if op.name == "linalg.matmul")
+        expected = sa._match_gemm(root, ops, lambda _: False)
+        with ir.InsertionPoint(ops[-1]):
+            unrelated = {root.clone() for _ in range(128)}
+        block_ops = [op.operation for op in block.operations]
+
+        def is_claimed(op):
+            assert op not in unrelated, "Inspected an unrelated GEMM"
+            return False
+
+        assert sa._match_gemm(root, block_ops, is_claimed) == expected
+    print("GEMM matching only inspects connected branches")
+
+
+# CHECK: GEMM matching only inspects connected branches
+test_gemm_matching_is_local()
+
+
 def test_handle_preservation():
     with ir.Context(), ir.Location.unknown():
         lh_dialects.register_and_load()
@@ -266,6 +290,18 @@ func.func @payload(%q: tensor<2x3xf32>, %k: tensor<2x3xf32>,
 }
 """
         )
+        if not materialize_bias:
+            block = payload.body.operations[0].regions[0].blocks[0]
+            block_ops = [op.operation for op in block.operations]
+            _, _, q_neg, q_flat, q_view, q_out, *unrelated, _ = block_ops
+
+            def is_claimed(op):
+                assert op not in unrelated, "Inspected an unrelated branch"
+                return False
+
+            assert sa._match_elementwise(q_view, block_ops, is_claimed) == [
+                ([q_neg, q_flat, q_view, q_out], q_neg)
+            ]
         with schedule_boilerplate() as (schedule, sequence):
             func = lh_transform.match_op(sequence.bodyTarget, "func.func")
             transform_ext.tag_subgraphs(func, kinds=["elementwise"])
@@ -421,6 +457,17 @@ func.func @reduction(%a: tensor<8x64xf32>, %out: tensor<8xf32>)
         ops = [op.operation for op in block.operations]
         assert not sa.is_contraction_op(ops[0])
         assert sa._match_reduction(ops[0], ops, lambda _: False)
+        # Independent reductions must not be reclassified for this seed.
+        with ir.InsertionPoint(ops[-1]):
+            unrelated = {ops[0].clone() for _ in range(128)}
+        block_ops = [op.operation for op in block.operations]
+
+        def is_claimed(op):
+            assert op not in unrelated, "Visited an unrelated reduction"
+            return False
+
+        matches = sa._match_reduction(ops[0], block_ops, is_claimed)
+        assert matches == [([ops[0], ops[1]], ops[1])]
     print("Generic contractions are not reduction roots")
 
 
