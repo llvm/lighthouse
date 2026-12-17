@@ -63,7 +63,7 @@ class InferXeGPUAttentionParamsOp(
             target_op = target_ops[0]
             rank = ir.ShapedType(target_op.results[0].type).rank
 
-            sg_rows = 16  # TODO implement sg_rows selection heuristic
+            sg_rows = 8  # TODO implement sg_rows selection heuristic
             d_head = None
 
             if isinstance(target_op, linalg.GenericOp):
@@ -80,7 +80,12 @@ class InferXeGPUAttentionParamsOp(
                 d_head = leaf_op_result_shape[-1]
                 if d_head > 64:
                     # Use a smaller reduction tile to reduce register pressure.
-                    reduction_tile = 32
+                    # 16 keys keep the K and V tiles, the accumulator and Q
+                    # resident at once for 128-wide heads.
+                    reduction_tile = 16 if d_head == 128 else 32
+                    # Short row blocks leave less of the causal diagonal block
+                    # masked; each subgroup still owns 8 query rows.
+                    wg_rows = 32
 
                 # Tile every leading parallel dim (incl. the GQA group) by 1, the
                 # query-row dim by the WG row size, and leave d_head untiled.

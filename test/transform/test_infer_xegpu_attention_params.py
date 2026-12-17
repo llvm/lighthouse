@@ -278,7 +278,9 @@ run("gqa", GQA_PAYLOAD)
 
 # CHECK-LABEL: Test: gqa_head_128
 # CHECK-DAG: d_head = 128 : i64
-# CHECK-DAG: reduction_tile = 32 : i64
+# CHECK-DAG: reduction_tile = 16 : i64
+# CHECK: scf.forall
+# CHECK-SAME: in (2, 3, 5, 8)
 run("gqa_head_128", GQA_PAYLOAD.replace("256x64", "256x128"))
 
 # CHECK-LABEL: Test: gqa_head_128_forced
@@ -293,16 +295,16 @@ run(
 # reduces that to a 1D workgroup tile [128] and reduction tile [0, 64].
 # CHECK-LABEL: Test: infer_xegpu_attention_params_contract
 # CHECK-DAG: wg_tile = 128 : i64
-# CHECK-DAG: sg_tile = 16 : i64
+# CHECK-DAG: sg_tile = 8 : i64
 # CHECK-DAG: reduction_tile = 64 : i64
 run_contract("infer_xegpu_attention_params_contract", CONTRACT_PAYLOAD)
 
 # The first xegpu.dpas in bar.mlir has a (128, 64) result and (128, 64)
-# operand A, so it infers wg=[128, 1], sg=[16, 0], and red=[0, 64].
+# operand A, so it infers wg=[128, 1], sg=[8, 0], and red=[0, 64].
 # CHECK-LABEL: Test: infer_xegpu_attention_params_dpas
 # CHECK-DAG: wg_tile_0 = 128 : i64
 # CHECK-DAG: wg_tile_1 = 1 : i64
-# CHECK-DAG: sg_tile_0 = 16 : i64
+# CHECK-DAG: sg_tile_0 = 8 : i64
 # CHECK-DAG: sg_tile_1 = 0 : i64
 # CHECK-DAG: reduction_tile = 64 : i64
 # CHECK-DAG: d_head = 64 : i64
