@@ -1,7 +1,19 @@
 # RUN: %PYTHON %s --dump-kernel=xegpu-wg | FileCheck %s
 # RUN: %PYTHON %s --dump-kernel=xegpu-wg --wg-rows 64 --sg-rows 32 --reduction-tile 32 --q-load-tile 16 16 --prefetch-tile 32 16 --nb-prefetch 2 | FileCheck %s --check-prefixes=CHECK,OVERRIDE
 # CHECK: module attributes {gpu.container_module} {
+# RUN: %PYTHON %s --dump-kernel=xegpu-wg --n-ctx 1024 --split-k 4 | FileCheck %s --check-prefix=SPLITK
 # OVERRIDE: xegpu.dpas {{.*}}vector<64x64xf16>, vector<64x32xf16>, vector<64x32xf32>
+# Split-K: a partials kernel over (WG grid, chunk) and a merge kernel.
+# SPLITK: gpu.launch_func @payload_kernel::@payload_kernel blocks in (%{{.+}}, %{{.+}}, %c4)
+# SPLITK: gpu.launch_func @payload_kernel_0::@payload_kernel blocks in (%{{.+}}, %{{.+}}, %c1)
+# SPLITK: gpu.func @payload_kernel
+# SPLITK-NOT: memref.alloc
+# SPLITK: xegpu.dpas
+# SPLITK: xegpu.dpas
+# SPLITK: gpu.func @payload_kernel
+# SPLITK-NOT: xegpu.dpas
+# SPLITK-NOT: memref.alloc
+# SPLITK: xegpu.store_nd
 
 """
 XeGPU fused attention benchmark.
@@ -269,6 +281,13 @@ def parse_cli():
         help="Prefetch tile size for prefetching K and V tiles.",
     )
     parser.add_argument(
+        "--split-k",
+        type=int,
+        default=None,
+        help="Split the key axis into this many chunks (flash-decoding): a "
+        "partials kernel over (work groups, chunks) plus a merge kernel.",
+    )
+    parser.add_argument(
         "--nb-prefetch",
         type=int,
         default=1,
@@ -337,6 +356,8 @@ if __name__ == "__main__":
         "prefetch_tile": args.prefetch_tile,
         "nb_prefetch": args.nb_prefetch,
     }
+    if args.split_k is not None:
+        layer_params["split_k"] = args.split_k
 
     params = ScheduleParameters([layer_params])
 

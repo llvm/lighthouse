@@ -206,7 +206,12 @@ def _is_softmax(r1_loop: ir.OpView, e: ir.OpView) -> bool:
     ops = list(body.operations)
     if len(indices) == 1 and len(ops) == 3:
         sub, exp, yield_op = [opview(op) for op in ops]
-        inner = map_loop_results_to_inner_reductions(r1_loop)[results[0]]
+        # An untiled R1 (as used by the parallel split) is its own inner reduction.
+        inner = (
+            r1_loop
+            if isinstance(r1_loop, linalg.GenericOp)
+            else map_loop_results_to_inner_reductions(r1_loop)[results[0]]
+        )
         inner_ops = list(inner.regions[0].blocks[0].operations)
         if (
             isinstance(sub, arith.SubFOp)

@@ -24,6 +24,9 @@ def get_xegpu_pipeline(
     sg_tile = parameters.get("sg_tile", None)
     wg_subtile = parameters.get("wg_subtile", None)
     reduction_tile = parameters.get("reduction_tile", None)
+    # Split attention's key axis into this many chunks (flash-decoding):
+    # a partials kernel over (WG grid, chunk) plus a merge kernel.
+    split_k = parameters.get("split_k", None)
     if wg_tile is None and all(k in parameters for k in ("wg_m", "wg_n")):
         wg_tile = [parameters["wg_m"], parameters["wg_n"]]
     if sg_tile is None and all(k in parameters for k in ("sg_m", "sg_n")):
@@ -66,6 +69,7 @@ def get_xegpu_pipeline(
             reduction_tile=reduction_tile,
             wg_subtile=wg_subtile,
             device=device,
+            split_k=split_k,
         )
     )
     if stop_at_stage == "tiled":

@@ -37,6 +37,8 @@ from .ops.fold_tensor_vector_transfers import fold_tensor_vector_transfers
 from .ops.filter_by_name import filter_by_name
 from .ops.filter_reduction_ops import filter_reduction_ops
 from .ops.fuse_dependent_reduction_ops import fuse_dependent_reduction_ops
+from .ops.split_dependent_reductions import split_dependent_reductions
+from .ops.hoist_split_forall import hoist_split_forall
 from .ops.filter_non_contraction_reductions import filter_non_contraction_reductions
 from .ops.rewrite_attention_row_mask import rewrite_attention_row_mask
 from .ops.filter_contraction_ops import filter_contraction_ops
@@ -113,6 +115,8 @@ __all__ = [
     "match_subgraph",
     "move_contraction_scale_to_lhs",
     "fold_transpose_into_matmul",
+    "split_dependent_reductions",
+    "hoist_split_forall",
     "exp_to_exp2",
     "move_scale_to_lhs",
     "sink_normalization",

@@ -72,6 +72,9 @@ def _ancestor_in_block(op: ir.Operation | ir.OpView, block: ir.Block):
     """Find the ancestor of an op directly inside a block."""
     current = opview(op).operation
     while current is not None:
+        # A top-level op has no parent block; asking for it aborts.
+        if current.parent is None:
+            return None
         parent = current.block
         if parent is None:
             return None
@@ -87,13 +90,15 @@ def _post_dominates(a: ir.Operation | ir.OpView, b: ir.Operation | ir.OpView) ->
     a_op, b_op = opview(a).operation, opview(b).operation
     if a_op == b_op:
         return True
-    block = a_op.block
-    if block is None:
-        return False
-    anchor = _ancestor_in_block(b_op, block)
-    if anchor is None:
-        return False
-    return anchor == a_op or anchor.is_before_in_block(a_op)
+    # `b` nested in `a`'s block (e.g. E inside a loop, its user after it).
+    anchor = _ancestor_in_block(b_op, a_op.block)
+    if anchor is not None:
+        return anchor == a_op or anchor.is_before_in_block(a_op)
+    # `a` nested in `b`'s block (e.g. a user in an scf.forall.in_parallel).
+    anchor = _ancestor_in_block(a_op, b_op.block)
+    if anchor is not None:
+        return anchor == b_op or b_op.is_before_in_block(anchor)
+    return False
 
 
 def _backward_slice(value: ir.Value) -> set:
