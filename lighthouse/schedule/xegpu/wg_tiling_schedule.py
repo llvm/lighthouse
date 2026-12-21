@@ -62,6 +62,7 @@ def apply_subgraph_tiling(
     device: str | None = None,
     force_wg_subtile: list[int] | None = None,
     force_reduction_tile: list[int] | None = None,
+    split_k: int | None = None,
 ) -> ir.Operation:
     """Partition and tile Linalg computations into XeGPU workgroup kernels.
 
@@ -231,6 +232,7 @@ def apply_subgraph_tiling(
             subgraph=id,
             force_wg_tile=force_wg_tile,
             force_reduction_tile=force_reduction_tile,
+            split_k=split_k,
         )
         transform.yield_()
     func = apply_registered_pass(func, "remove-dead-values")
@@ -309,8 +311,12 @@ def apply_attention_tiling(
     subgraph: ir.Value,
     force_wg_tile: list[int] | None = None,
     force_reduction_tile: list[int] | None = None,
+    split_k: int | None = None,
 ) -> ir.Operation:
     """Tile attention, including causal score producers, into one WG kernel.
+
+    With `split_k`, it becomes two kernels: per-chunk partials over
+    (WG grid, chunk), then a merge (plus the epilogue) over the WG grid.
 
     Shapes must already be prepared. Matching and initial
     fusion are restricted to its members; online fusion stays inside the WG.
@@ -403,7 +409,21 @@ def apply_attention_tiling(
     transform.apply_dce(func)
     lh_transform.cleanup(func)
 
-    wg_loop = transform_to_flash_attention(anytype, wg_loop, reduction_tile)
+    wg_loop = transform_to_flash_attention(
+        anytype, wg_loop, reduction_tile, num_chunks=split_k, unroll_merge=True
+    )
+    if split_k is not None:
+        # Chunks become a grid dimension of a partials kernel; the merge and
+        # the epilogue form a second kernel over the original WG grid.
+        _partials, wg_loop = transform_ext.hoist_split_forall(wg_loop)
+        # Slices of a shared tensor.empty become per-WG empties, which
+        # empty-tensor elimination then backs by the partials buffer instead
+        # of a private allocation.
+        with ir.InsertionPoint(transform.apply_patterns(func).patterns):
+            tensor.apply_patterns_tensor_fold_tensor_empty(
+                fold_single_use_only=False
+            )
+        lh_transform.cleanup(func)
     consumers = transform_ext.match_subgraph(func, subgraph, role="epilogue")
     wg_loop = transform_ext.fuse_forall_epilogue(wg_loop, consumers)
 
@@ -428,8 +448,13 @@ def wg_tiling_schedule(
     payload_func_name: str | None = None,
     wg_subtile: list[int] | None = None,
     device: str | None = None,
+    split_k: int | None = None,
 ) -> ir.Module:
-    """Tile for workgroup parallelism and reduction; overrides assume one subgraph."""
+    """Tile for workgroup parallelism and reduction; overrides assume one subgraph.
+
+    `split_k` splits attention's key axis into that many chunks: one kernel
+    computes per-chunk partials over (WG grid, chunk), a second merges them.
+    """
 
     with schedule_boilerplate() as (schedule, named_seq):
         op_names = ["linalg.generic", "linalg.matmul"]
@@ -445,6 +470,7 @@ def wg_tiling_schedule(
             force_wg_subtile=wg_subtile,
             force_reduction_tile=reduction_tile,
             device=device,
+            split_k=split_k,
         )
         payload_func = transform_ext.expand_output_destination(payload_func)
         lh_transform.cleanup(payload_func)
