@@ -18,7 +18,13 @@ module {
 
 
 def run(
-    name, shape, min_threads=0, device=None, expect_failure=False, packed_shape=False
+    name,
+    shape,
+    min_threads=0,
+    device=None,
+    expect_failure=False,
+    packed_shape=False,
+    num_subgroups=None,
 ):
     print(f"Test: {name}", flush=True)
     with ir.Context(), ir.Location.unknown():
@@ -39,9 +45,19 @@ def run(
                     transform.ParamConstantOp(transform.AnyParamType.get(), attr).param
                     for attr in shape_attrs
                 ]
-            rows, cols = transform_ext.infer_xegpu_prefetch_tile(
-                shape_params, min_threads=min_threads, device=device
-            )
+            if num_subgroups is None:
+                rows, cols = transform_ext.infer_xegpu_prefetch_tile(
+                    shape_params, min_threads=min_threads, device=device
+                )
+            else:
+                count = transform.ParamConstantOp(
+                    transform.AnyParamType.get(), ir.IntegerAttr.get(i64, num_subgroups)
+                ).param
+                grid, (rows, cols) = transform_ext.infer_xegpu_prefetch_layout(
+                    shape_params, num_subgroups=count, device=device
+                )
+                transform.annotate(func, "grid_rows", param=grid[0])
+                transform.annotate(func, "grid_cols", param=grid[1])
             transform.annotate(func, "rows", param=rows)
             transform.annotate(func, "cols", param=cols)
             transform.yield_()
@@ -70,6 +86,23 @@ run("packed_shape", [64, 64], packed_shape=True)
 # CHECK-DAG: rows = 8 : i64
 # CHECK-DAG: cols = 16 : i64
 run("attention_3b", [32, 128], device="B70")
+
+# The same shape on a 16-subgroup launch uses a 4x4 grid (not the 8B default).
+# CHECK-LABEL: Test: sixteen_subgroups
+# CHECK-DAG: cols = 32 : i64
+# CHECK-DAG: rows = 8 : i64
+# CHECK-DAG: grid_cols = 4 : i64
+# CHECK-DAG: grid_rows = 4 : i64
+run("sixteen_subgroups", [32, 128], num_subgroups=16)
+
+# Two subgroups cannot cover this block in one instruction each. Distribute
+# two 32x32 tiles and let each subgroup repeat its instruction across columns.
+# CHECK-LABEL: Test: repeated_tiles
+# CHECK-DAG: cols = 32 : i64
+# CHECK-DAG: rows = 32 : i64
+# CHECK-DAG: grid_cols = 2 : i64
+# CHECK-DAG: grid_rows = 1 : i64
+run("repeated_tiles", [32, 128], num_subgroups=2)
 
 # A small tile may use fewer threads when no minimum is requested.
 # CHECK-LABEL: Test: small_tile

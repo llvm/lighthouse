@@ -5,18 +5,31 @@
 # CHECK-SAME: known_grid_size = array<i32: 32, 4, 4>
 # CHECK: %[[QUERY_BLOCK:[a-zA-Z0-9_]+]] = gpu.block_id z
 # CHECK: %[[QUERY:[a-zA-Z0-9_]+]] = arith.muli %[[QUERY_BLOCK]],
+# Key tiles are split into unmasked, diagonal and skipped fully masked ranges.
+# CHECK: %[[VIS_END:[a-zA-Z0-9_]+]] = arith.minsi %{{.+}}, %c512
+# CHECK: %[[DIAG_END:[a-zA-Z0-9_]+]] = arith.minsi %{{.+}}, %c512
 # CHECK-NOT: scf.for
-# CHECK: vector.broadcast %[[QUERY]] : index
-# CHECK-NOT: scf.for
-# CHECK: scf.for %[[KEY:[a-zA-Z0-9_]+]] =
-# CHECK: vector.broadcast %[[KEY]] : index
-# CHECK: arith.cmpi sge, {{.*}} : vector<128x64xi64>
-# CHECK-NEXT: arith.select
-# CHECK-NOT: math.log
+# CHECK: scf.for %{{.+}} = %c0 to %[[VIS_END]] step %c64
+# CHECK-NOT: arith.cmpi
 # CHECK: xegpu.dpas
 # CHECK: vector.multi_reduction <maxnumf>
 # CHECK: math.exp
 # CHECK: xegpu.dpas
+# CHECK: } {__reduction_loop__}
+# CHECK: %[[DIAG_LEN:[a-zA-Z0-9_]+]] = arith.subi %[[DIAG_END]], %[[VIS_END]]
+# CHECK: vector.broadcast %[[QUERY]] : index
+# CHECK-NOT: scf.for
+# CHECK: scf.for %[[TILE:[a-zA-Z0-9_]+]] = %c0 to %[[DIAG_LEN]] step %c64
+# CHECK: %[[KEY:[a-zA-Z0-9_]+]] = arith.addi %[[TILE]], %[[VIS_END]]
+# CHECK: vector.broadcast %[[KEY]] : index
+# CHECK: arith.cmpi sge, {{.*}} : vector<128x64xi64>
+# CHECK-NEXT: arith.select
+# CHECK: xegpu.dpas
+# CHECK: vector.multi_reduction <maxnumf>
+# CHECK: math.exp
+# CHECK: xegpu.dpas
+# CHECK: } {__reduction_loop__}
+# CHECK-NOT: scf.for
 # CHECK: xegpu.store_nd
 # CHECK-NOT: scf.for
 # CHECK-NOT: gpu.func

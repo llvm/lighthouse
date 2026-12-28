@@ -14,16 +14,17 @@ The model and its pretrained weights stay on CPU for capture and import.
 the model. The dump goes to stdout unless --output is provided. Using
 --output alone dumps the imported linalg-on-tensors MLIR as before.
 --execute attempts XeGPU lowering and transfers the captured tensors to XPU
-in Dynamo order. --verify checks against eager CPU execution without an
-explicit mask. --benchmark times resident-input prefill calls, including
+in Dynamo order. --verify checks valid tokens against native Hugging Face
+SDPA on CPU. --benchmark times resident-input prefill calls, including
 output allocation, host launch work, and GPU completion, but not compilation
 or CPU/XPU transfers. It does not perform generation, sampling, or KV caching.
-The graph has fixed input shapes, no padding, and no KV cache. By default,
-all positions are projected to logits, producing [batch, sequence, vocabulary].
-Use --logits-to-keep N to project only the last N positions.
-By default, capture receives a prebuilt 4D additive causal mask
-shared across batches and heads. Use --no-attention-mask to capture the
-Hugging Face model's default masking path instead.
+
+Prefill uses fixed shapes. Short prompts are left-padded so the last position
+is a real token. By default the model builds its causal mask inside the graph
+from a 2D token validity mask. Use --no-attention-mask on unpadded inputs to
+capture native SDPA without passing a mask to the model.
+All positions are projected to logits unless --logits-to-keep N selects the
+last N. Verification and logit statistics exclude padding positions.
 """
 
 import argparse
@@ -34,7 +35,14 @@ from time import perf_counter
 import torch
 from mlir import ir
 from torch.nn.attention import SDPBackend, sdpa_kernel
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import (
+    AttentionInterface,
+    AttentionMaskInterface,
+    AutoModelForCausalLM,
+    AutoTokenizer,
+)
+from transformers.integrations.sdpa_attention import sdpa_attention_forward
+from transformers.masking_utils import sdpa_mask
 
 from lighthouse.execution.runner import Runner
 from lighthouse.ingress.torch import import_from_model
@@ -45,6 +53,40 @@ from lighthouse.schedule.xegpu import get_xegpu_pipeline
 
 class ImportComplete(Exception):
     pass
+
+
+def prefill_mask(
+    *, dtype: torch.dtype, attention_mask: torch.Tensor | None, **kwargs
+) -> torch.Tensor:
+    """Express the model's mask as an additive SDPA bias for uncached prefill."""
+    if (
+        attention_mask is None
+        or attention_mask.shape != (kwargs["batch_size"], kwargs["kv_length"])
+        or kwargs["q_length"] != kwargs["kv_length"]
+        or kwargs.get("q_offset", 0) != 0
+        or kwargs.get("kv_offset", 0) != 0
+    ):
+        raise ValueError("Expected a 2D token mask for square, zero-offset prefill")
+
+    # Let HF evaluate the model's predicate, but broadcast padding separately
+    # to avoid the advanced indexing in its default padding lookup.
+    kwargs.update(allow_is_causal_skip=False, allow_is_bidirectional_skip=False)
+    allowed = sdpa_mask(**kwargs)
+    if allowed is None:
+        raise RuntimeError("Expected an explicit Hugging Face attention mask")
+    zero = torch.tensor(0.0, dtype=dtype, device=allowed.device)
+    neg_inf = torch.tensor(float("-inf"), dtype=dtype, device=allowed.device)
+    key_bias = torch.where(attention_mask[:, None, None, :], zero, neg_inf)
+    # Keep the causal comparison outermost so the tiler can prove that future
+    # tiles contribute only -inf, independently of the runtime padding bits.
+    return torch.where(allowed, key_bias, neg_inf)
+
+
+def register_lighthouse_sdpa() -> str:
+    name = "lighthouse_sdpa"
+    AttentionInterface.register(name, sdpa_attention_forward)
+    AttentionMaskInterface.register(name, prefill_mask)
+    return name
 
 
 def time_prefill(jit_fn, device_args, *, nwarmup=10, nruns=30):
@@ -124,22 +166,66 @@ class LogitDrift:
             )
 
 
-def load_prompt_ids(model_path, path, batch_size, sequence_length):
-    """Tokenize one prompt per line, truncating long prompts without padding."""
+def valid_logit_chunks(actual, reference, attention_mask):
+    """Pair valid rows of the projected suffix without copying the full logits."""
+    if actual.shape != reference.shape:
+        raise ValueError("Compiled and eager logits have different shapes")
+    valid = (
+        torch.ones(actual.shape[:2], dtype=torch.bool)
+        if attention_mask is None
+        else attention_mask[:, -actual.shape[1] :].bool()
+    )
+    for rows, expected, keep in zip(
+        actual.flatten(0, 1).split(64),
+        reference.flatten(0, 1).split(64),
+        valid.flatten().split(64),
+        strict=True,
+    ):
+        if keep.all():
+            yield rows, expected
+        elif keep.any():
+            yield rows[keep], expected[keep]
+
+
+def load_prompt_batch(model_path, path, batch_size, sequence_length):
+    """Tokenize one prompt per line and return IDs and left-padded token validity."""
     prompts = path.read_text(encoding="utf-8").splitlines()
     if len(prompts) != batch_size or any(not prompt.strip() for prompt in prompts):
         raise ValueError(
             f"{path}: expected exactly {batch_size} non-empty prompt lines"
         )
-    tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
-    rows = tokenizer(prompts, truncation=True, max_length=sequence_length)["input_ids"]
-    for i, row in enumerate(rows, start=1):
-        if len(row) != sequence_length:
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_path, local_files_only=True, padding_side="left"
+    )
+    if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
+        tokenizer.pad_token = tokenizer.eos_token
+    batch = tokenizer(
+        prompts,
+        truncation=True,
+        max_length=sequence_length,
+        padding="max_length" if tokenizer.pad_token_id is not None else False,
+        return_attention_mask=True,
+    )
+    for i, mask in enumerate(batch["attention_mask"], start=1):
+        if not any(mask):
+            raise ValueError(f"{path}:{i}: prompt has no valid tokens")
+        if len(mask) != sequence_length:
+            raise ValueError(f"{path}:{i}: padding requires a PAD or EOS token")
+    return torch.tensor(batch["input_ids"], dtype=torch.long), torch.tensor(
+        batch["attention_mask"], dtype=torch.long
+    )
+
+
+def load_prompt_ids(model_path, path, batch_size, sequence_length):
+    """Return only token IDs for callers that cannot handle padding."""
+    inputs, validity = load_prompt_batch(model_path, path, batch_size, sequence_length)
+    for i, length in enumerate(validity.sum(dim=1).tolist(), start=1):
+        if length != sequence_length:
             raise ValueError(
-                f"{path}:{i}: got {len(row)} tokens; need at least {sequence_length} "
+                f"{path}:{i}: got {length} tokens; need at least {sequence_length} "
                 "before truncation (padding is not supported)"
             )
-    return torch.tensor(rows, dtype=torch.long)
+    return inputs
 
 
 def lower_for_xpu(module: ir.Module, stop_at_stage: str | None = None) -> ir.Module:
@@ -190,7 +276,7 @@ def main():
     parser.add_argument(
         "--prompt-file",
         type=Path,
-        help="One prompt per batch row, each at least --sequence-length tokens",
+        help="One prompt per batch row; truncate or left-pad to --sequence-length",
     )
     parser.add_argument(
         "--report-logits",
@@ -201,7 +287,7 @@ def main():
         "--attention-mask",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="pass a prebuilt 4D additive causal mask (default: enabled)",
+        help="Build the model's mask in the graph from token validity (default: enabled; required for padding)",
     )
     args = parser.parse_args()
     if not (args.output or args.dump_kernel or args.execute):
@@ -222,37 +308,37 @@ def main():
         parser.error("--execute requires a PyTorch XPU device")
 
     print("Loading Hugging Face model", file=sys.stderr, flush=True)
+    implementation = register_lighthouse_sdpa() if args.attention_mask else "sdpa"
     model = AutoModelForCausalLM.from_pretrained(
         args.model,
         local_files_only=True,
         dtype=torch.bfloat16,
-        attn_implementation="sdpa",
+        attn_implementation=implementation,
     )
     model.cpu().eval()
     model.config.use_cache = False
     if args.prompt_file is None:
         inputs = torch.ones((args.batch_size, args.sequence_length), dtype=torch.long)
+        attention_mask = torch.ones_like(inputs) if args.attention_mask else None
+    elif args.attention_mask:
+        inputs, attention_mask = load_prompt_batch(
+            args.model, args.prompt_file, args.batch_size, args.sequence_length
+        )
     else:
         inputs = load_prompt_ids(
             args.model, args.prompt_file, args.batch_size, args.sequence_length
         )
-        if (
-            inputs.min().item() < 0
-            or inputs.max().item() >= model.get_input_embeddings().weight.shape[0]
-        ):
-            raise ValueError("Prompt contains token IDs outside the embedding table")
+        attention_mask = None
+    if (
+        inputs.min().item() < 0
+        or inputs.max().item() >= model.get_input_embeddings().weight.shape[0]
+    ):
+        raise ValueError("Prompt contains token IDs outside the embedding table")
     print(
         f"Prefill: {len(model.model.layers)} layers, {args.batch_size} x {args.sequence_length} tokens",
         file=sys.stderr,
         flush=True,
     )
-    attention_mask = None
-    if args.attention_mask:
-        attention_mask = torch.full(
-            (1, 1, args.sequence_length, args.sequence_length),
-            float("-inf"),
-            dtype=torch.bfloat16,
-        ).triu(diagonal=1)
     model_inputs = dict(
         input_ids=inputs,
         attention_mask=attention_mask,
@@ -322,7 +408,8 @@ def main():
             )
             if args.verify or args.report_logits:
                 start = perf_counter()
-                reference = model(**(model_inputs | {"attention_mask": None}))
+                model.set_attn_implementation("sdpa")
+                reference = model(**model_inputs)
                 print(
                     f"Eager CPU reference: {perf_counter() - start:.1f} s",
                     file=sys.stderr,
@@ -338,19 +425,18 @@ def main():
                 nruns=args.nruns,
             )
         if args.report_logits:
-            actual_logits, reference_logits = result[0], reference[0]
-            if actual_logits.shape != reference_logits.shape:
-                raise ValueError("Compiled and eager logits have different shapes")
             drift = LogitDrift()
-            for actual, expected in zip(
-                actual_logits.flatten(0, 1).split(64),
-                reference_logits.flatten(0, 1).split(64),
-                strict=True,
+            for actual, expected in valid_logit_chunks(
+                result[0], reference[0], attention_mask
             ):
                 drift.update(actual, expected)
             drift.report()
         if args.verify:
-            torch.testing.assert_close(result, reference, rtol=2e-2, atol=2e-2)
+            for actual, expected in valid_logit_chunks(
+                result[0], reference[0], attention_mask
+            ):
+                torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(result[1:], reference[1:], rtol=2e-2, atol=2e-2)
             print("Verification PASSED (eager CPU reference)", flush=True)
         return
 

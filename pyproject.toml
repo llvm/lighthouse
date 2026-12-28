@@ -25,7 +25,7 @@ dev = [
 ingress_torch_mlir = [
     "torch-mlir==20261001",
     "ml_dtypes",
-    "transformers",
+    "transformers==5.18.0",
 ]
 # Additional "targets" which pull in optional dependencies -- use `uv sync --extra TARGET`
 ingress_torch_cpu = [

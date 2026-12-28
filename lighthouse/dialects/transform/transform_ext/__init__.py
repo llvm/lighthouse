@@ -20,7 +20,10 @@ from .ops.extract_handle import extract_handle
 from .ops.get_tileable_consumers import get_tileable_consumers
 from .ops.get_tiling_sizes import get_tiling_sizes
 from .ops.infer_xegpu_gemm_params import infer_xegpu_gemm_params
-from .ops.infer_xegpu_prefetch_tile import infer_xegpu_prefetch_tile
+from .ops.infer_xegpu_prefetch_tile import (
+    infer_xegpu_prefetch_layout,
+    infer_xegpu_prefetch_tile,
+)
 from .ops.infer_gemm_store_layout import infer_gemm_store_layout
 from .ops.infer_xegpu_attention_params import infer_xegpu_attention_params
 from .ops.infer_xegpu_elementwise_params import infer_xegpu_elementwise_params
@@ -64,6 +67,7 @@ from .ops.sink_normalization_past_contraction import (
     sink_normalization_past_contraction,
 )
 from .ops.move_contraction_scale_to_lhs import move_contraction_scale_to_lhs
+from .ops.split_reduction_loop_by_index_mask import split_reduction_loop_by_index_mask
 
 __all__ = [
     "REDUCTION_LOOP_ATTR_NAME",
@@ -107,6 +111,7 @@ __all__ = [
     "infer_xegpu_attention_params",
     "infer_xegpu_elementwise_params",
     "infer_xegpu_gemm_params",
+    "infer_xegpu_prefetch_layout",
     "infer_xegpu_prefetch_tile",
     "infer_xegpu_reduction_params",
     "match_subgraph",
@@ -126,6 +131,7 @@ __all__ = [
     "sink_extract_slice_into_loop",
     "sink_normalization_past_contraction",
     "split_concat_output",
+    "split_reduction_loop_by_index_mask",
     "tag_subgraphs",
     "trace_producers",
     "update_address_space",
